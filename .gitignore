@@ -1,0 +1,16 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated builds and local launchers
+/build/
+/dist/
+*.exe
+*.bak
+*.lnk
+
+# Local monitor settings and session logs
+/display_profiles.json
+*.jsonl
