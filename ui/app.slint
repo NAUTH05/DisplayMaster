@@ -1,0 +1,121 @@
+import { Button, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export struct DisplayItem {
+    label: string,
+    details: string,
+    primary: bool,
+    map_x: float,
+    map_y: float,
+    map_width: float,
+    map_height: float,
+}
+
+export component MainWindow inherits Window {
+    in property <[DisplayItem]> displays;
+    in property <string> selected_name;
+    in property <string> selected_details;
+    in property <string> status;
+    in property <string> pending;
+    in property <string> profile_preview;
+    callback select_display(int);
+    callback refresh_displays();
+    callback apply_mode();
+    callback keep_changes();
+    callback revert_changes();
+    callback show_profiles();
+
+    title: "DisplayMaster";
+    width: 1120px;
+    height: 720px;
+    min-width: 760px;
+    min-height: 540px;
+
+    VerticalBox {
+        padding: 24px;
+        spacing: 14px;
+        Rectangle { background: #0d1119; }
+        HorizontalBox {
+            spacing: 14px;
+            Text { text: "DISPLAYMASTER"; color: #52d8ff; font-size: 24px; font-weight: 700; }
+            Text { text: "Displays"; color: #edf2fa; font-size: 18px; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "Refresh"; clicked => { root.refresh_displays(); } }
+            Button { text: "Profiles"; clicked => { root.show_profiles(); } }
+        }
+        HorizontalBox {
+            spacing: 16px;
+            Rectangle {
+                border-width: 1px;
+                border-color: #27344b;
+                background: #151d2b;
+                border-radius: 8px;
+                min-width: 570px;
+                VerticalBox {
+                    padding: 14px;
+                    spacing: 8px;
+                    Text { text: "DESKTOP MAP"; color: #91a4c1; font-size: 12px; font-weight: 700; }
+                    Text { text: "Select a monitor on the map or in the list"; color: #667794; font-size: 12px; }
+                    Rectangle {
+                        height: 260px;
+                        background: #101722;
+                        border-radius: 6px;
+                        clip: true;
+                        for item[idx] in root.displays : Rectangle {
+                            x: item.map_x * 1px;
+                            y: item.map_y * 1px;
+                            width: item.map_width * 1px;
+                            height: item.map_height * 1px;
+                            border-width: 1px;
+                            border-color: item.primary ? #52d8ff : #617493;
+                            background: item.primary ? #203c50 : #263247;
+                            border-radius: 4px;
+                            Text { text: item.label; color: #edf2fa; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.select_display(idx); } }
+                        }
+                    }
+                    Text { text: "The map uses the current desktop coordinates, including displays left of or above the primary display."; color: #72839f; font-size: 11px; wrap: word-wrap; }
+                }
+            }
+            Rectangle {
+                border-width: 1px;
+                border-color: #27344b;
+                background: #151d2b;
+                border-radius: 8px;
+                min-width: 340px;
+                VerticalBox {
+                    padding: 14px;
+                    spacing: 7px;
+                    Text { text: "DISPLAYS"; color: #91a4c1; font-size: 12px; font-weight: 700; }
+                    ListView {
+                        for item[idx] in root.displays : Button {
+                            text: item.label + "  ·  " + item.details;
+                            clicked => { root.select_display(idx); }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            border-width: 1px;
+            border-color: #27344b;
+            background: #151d2b;
+            border-radius: 8px;
+            VerticalBox {
+                padding: 16px;
+                spacing: 8px;
+                Text { text: root.selected_name; color: #edf2fa; font-size: 19px; font-weight: 700; }
+                Text { text: root.selected_details; color: #9fb0c9; font-size: 12px; }
+                Text { text: root.pending; color: #52d8ff; font-size: 13px; }
+                HorizontalBox {
+                    spacing: 8px;
+                    Button { text: "Apply mode"; clicked => { root.apply_mode(); } }
+                    Button { text: "Keep changes"; clicked => { root.keep_changes(); } }
+                    Button { text: "Revert"; clicked => { root.revert_changes(); } }
+                }
+                Text { text: root.profile_preview; color: #91a4c1; font-size: 12px; }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Text { text: root.status; color: #7ce8ba; font-size: 12px; }
+    }
+}

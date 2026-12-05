@@ -7,6 +7,7 @@ venv/
 # Generated builds and local launchers
 /build/
 /dist/
+target/
 *.exe
 *.bak
 *.lnk

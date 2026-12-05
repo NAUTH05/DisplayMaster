@@ -1,4 +1,4 @@
-import ctypes, subprocess, json, os, sys
+import ctypes, subprocess, json, os, sys, shutil, tempfile
 from datetime import datetime
 
 # ── Admin ─────────────────────────────────────────────────────────────
@@ -54,8 +54,15 @@ class ResolutionEngine:
             if not ctypes.windll.user32.EnumDisplayDevicesW(None,i,ctypes.byref(dd),0): break
             if dd.StateFlags & DD_ACTIVE:
                 displays.append({
-                    "name":dd.DeviceName,"string":dd.DeviceString.strip(),
-                    "primary":bool(dd.StateFlags & DD_PRIMARY)
+                    # `name` is the live ChangeDisplaySettingsEx target.  Keep
+                    # it alongside the human label so duplicate GPU names can
+                    # never select the first matching adapter by accident.
+                    "name":dd.DeviceName,"target_id":dd.DeviceName,
+                    "adapter_id":dd.DeviceID.strip(),
+                    "display_path":dd.DeviceID.strip(),
+                    "string":dd.DeviceString.strip(),
+                    "primary":bool(dd.StateFlags & DD_PRIMARY),
+                    "connection_state":"active"
                 })
             i+=1
         return displays
@@ -79,6 +86,9 @@ class ResolutionEngine:
                     mon_name = mon.DeviceString.strip()
                 displays.append({
                     "name": dd.DeviceName,
+                    "target_id": dd.DeviceName,
+                    "adapter_id": dd.DeviceID.strip(),
+                    "display_path": dd.DeviceID.strip(),
                     "string": dd.DeviceString.strip(),
                     "primary": bool(dd.StateFlags & DD_PRIMARY),
                     "monitor_hw": mon_hw,
@@ -145,13 +155,20 @@ class ResolutionEngine:
         if offsetX == 0 and offsetY == 0: return True, "Already primary"
 
         flags = CDS_UPDATEREGISTRY | 0x10000000 # CDS_NORESET
+        staged = []
         for d in displays:
             d["dm"].dmPositionX += offsetX
             d["dm"].dmPositionY += offsetY
             d["dm"].dmFields = 0x20 # DM_POSITION
             # Add CDS_SET_PRIMARY to target
             f = flags | 0x10 if d["name"] == device_name else flags
-            ctypes.windll.user32.ChangeDisplaySettingsExW(d["name"], ctypes.byref(d["dm"]), None, f, None)
+            result = ctypes.windll.user32.ChangeDisplaySettingsExW(d["name"], ctypes.byref(d["dm"]), None, f, None)
+            if result not in (DISP_CHANGE_SUCCESSFUL, DISP_CHANGE_RESTART):
+                # Commit nothing when a staging call fails; report the exact
+                # adapter so callers can show a partial/failed outcome.
+                ctypes.windll.user32.ChangeDisplaySettingsExW(None, None, None, 0, None)
+                return False, f"Failed to stage {d['name']} (code {result})"
+            staged.append(d["name"])
 
         r = ctypes.windll.user32.ChangeDisplaySettingsExW(None, None, None, 0, None)
         if r == DISP_CHANGE_SUCCESSFUL: return True, "Set as main display"
@@ -184,6 +201,7 @@ class ResolutionEngine:
                     "active": active,
                     "monitor_name": mon_name,
                     "monitor_hw": mon_hw,
+                    "connection_state": "active" if active else "software_disconnected",
                 })
             i += 1
         return displays
@@ -210,6 +228,11 @@ class ResolutionEngine:
     @staticmethod
     def disconnect_display(device_name):
         """Software-disconnect a display (like 'Disconnect this display' in Settings)."""
+        active = ResolutionEngine.get_displays()
+        if len(active) <= 1:
+            return False, "Refused: cannot disconnect the last usable display"
+        if not any(d.get("name") == device_name for d in active):
+            return False, "Display target disappeared; refresh and try again"
         dm = DEVMODE(); dm.dmSize = ctypes.sizeof(DEVMODE)
         dm.dmPelsWidth = 0
         dm.dmPelsHeight = 0
@@ -281,6 +304,11 @@ class ResolutionEngine:
     @staticmethod
     def duplicate_display(device_name, target_name):
         """Duplicate device_name onto the same position as target_name."""
+        if device_name == target_name:
+            return False, "Source and target must be different displays"
+        active = {d.get("name") for d in ResolutionEngine.get_displays()}
+        if device_name not in active or target_name not in active:
+            return False, "Source or target display disappeared; refresh and try again"
         # Get target's current position
         tdm = DEVMODE(); tdm.dmSize = ctypes.sizeof(DEVMODE)
         if not ctypes.windll.user32.EnumDisplaySettingsW(target_name, ENUM_CURRENT, ctypes.byref(tdm)):
@@ -325,7 +353,7 @@ class MonitorEngine:
     def get_monitors(cls):
         cmd = (
             "Get-PnpDevice -Class Monitor | "
-            "Select-Object FriendlyName,InstanceId,Status,ConfigManagerErrorCode | "
+            "Select-Object FriendlyName,InstanceId,Status,Present,ConfigManagerErrorCode | "
             "ConvertTo-Json -Depth 3"
         )
         out, err, code = cls._ps(cmd)
@@ -335,31 +363,30 @@ class MonitorEngine:
             data = json.loads(out)
             if isinstance(data, dict):
                 data = [data]
-            seen_hw = {}
+            result = []
             for d in data:
                 iid = d.get("InstanceId", "")
                 if "DEFAULT_MONITOR" in iid:
                     continue
-                parts = iid.split("\\")
-                hw_id = "\\".join(parts[:2]) if len(parts) >= 2 else iid
-                uid_str = parts[-1] if parts else ""
-                try:
-                    uid = int(uid_str.split("UID")[-1]) if "UID" in uid_str else 0
-                except (ValueError, IndexError):
-                    uid = 0
                 err_code = d.get("ConfigManagerErrorCode", -1)
+                present = d.get("Present")
+                enabled = err_code != 22
+                state = "enabled" if enabled else "disabled"
+                if present is False:
+                    state = "non_present"
                 candidate = {
                     "name":        d.get("FriendlyName") or "Unknown Monitor",
                     "instance_id": iid,
                     "status":      d.get("Status", "Unknown"),
-                    "enabled":     err_code != 22,
-                    "_uid":        uid,
-                    "_hw":         hw_id,
+                    "present":     present is not False,
+                    "connection_state": state,
+                    "enabled":     enabled,
                 }
-                if hw_id not in seen_hw or uid > seen_hw[hw_id]["_uid"]:
-                    seen_hw[hw_id] = candidate
-            result = [{k: v for k, v in m.items() if not k.startswith("_")}
-                      for m in seen_hw.values()]
+                # Do not group by hardware model: two identical panels have
+                # different InstanceIds and must remain separate targets.
+                # Build in input order while retaining every unique instance.
+                if not any(m["instance_id"] == iid for m in result):
+                    result.append(candidate)
             return result, None
         except Exception as e:
             return [], str(e)
@@ -380,6 +407,22 @@ class MonitorEngine:
         """
         if not actions_dict:
             return {}
+        # Evaluate the complete operation before touching the host.  Never
+        # leave the user with zero enabled monitor devices.
+        monitors, _ = cls.get_monitors()
+        current = {m.get("instance_id"): bool(m.get("enabled")) and m.get("present", True)
+                   for m in monitors}
+        enabled_now = sum(1 for value in current.values() if value)
+        disabling = sum(1 for iid, action in actions_dict.items()
+                        if action == "disable" and current.get(iid) is True)
+        enabling = sum(1 for iid, action in actions_dict.items()
+                       if action == "enable" and current.get(iid) is False)
+        if enabled_now and disabling >= enabled_now and enabling == 0:
+            return {iid: (False, "Refused: operation would disable the last usable display")
+                    for iid in actions_dict}
+        # Enable replacement devices before disabling old ones.
+        actions_dict = dict(sorted(actions_dict.items(),
+                                   key=lambda item: 0 if item[1] == "enable" else 1))
         lines = []
         for iid, action in actions_dict.items():
             verb    = "Enable" if action == "enable" else "Disable"
@@ -422,7 +465,11 @@ class MonitorEngine:
         safe = instance_id.replace('`', '``').replace('"', '`"')
         cmd = (
             f'try {{ $dev = Get-PnpDevice -InstanceId "{safe}" -ErrorAction Stop; '
+            f'if ($dev.Present -eq $true) {{ throw "Device is present; ghost cleanup is only for non-present devices" }}; '
             f'& pnputil /remove-device "{safe}" | Out-Null; '
+            f'if ($LASTEXITCODE -ne 0) {{ throw "pnputil failed with exit code $LASTEXITCODE" }}; '
+            f'$remaining = Get-PnpDevice -InstanceId "{safe}" -ErrorAction SilentlyContinue; '
+            f'if ($remaining) {{ throw "Device removal was not verified" }}; '
             f'Write-Output "OK" }} '
             f'catch {{ Write-Output "ERR|$($_.Exception.Message)" }}'
         )
@@ -440,25 +487,69 @@ def _data_path(f):
 
 class ProfileEngine:
     FILE=_data_path("display_profiles.json")
+    last_error = None
 
     @classmethod
     def load(cls):
+        cls.last_error = None
         try:
-            with open(cls.FILE,"r",encoding="utf-8") as f: return json.load(f)
-        except: return []
+            with open(cls.FILE,"r",encoding="utf-8") as f:
+                profiles = json.load(f)
+            if not isinstance(profiles, list):
+                raise ValueError("profile file must contain a JSON array")
+            normalized = []
+            for profile in profiles:
+                if not isinstance(profile, dict):
+                    raise ValueError("profile entries must be JSON objects")
+                profile = dict(profile)
+                actions = profile.get("monitor_actions")
+                if not isinstance(actions, dict):
+                    actions = {}
+                else:
+                    actions = dict(actions)
+                # Legacy profiles only carried disable_monitors. Import them
+                # in memory and retain the original field for compatibility.
+                for iid in profile.get("disable_monitors", []) or []:
+                    actions.setdefault(iid, "disable")
+                profile["monitor_actions"] = actions
+                normalized.append(profile)
+            return normalized
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            cls.last_error = f"Could not read {cls.FILE}: {exc}"
+            return []
 
     @classmethod
     def save(cls,profiles):
-        with open(cls.FILE,"w",encoding="utf-8") as f: json.dump(profiles,f,indent=2)
+        parent = os.path.dirname(cls.FILE) or "."
+        if os.path.exists(cls.FILE):
+            backup = cls.FILE + ".migration-backup"
+            if not os.path.exists(backup):
+                shutil.copy2(cls.FILE, backup)
+        fd, tmp = tempfile.mkstemp(prefix="display_profiles.", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(profiles, f, indent=2)
+                f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, cls.FILE)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
     @classmethod
-    def add(cls, name, monitor_name, monitor_device, width, height, freq, bpp=32, disable_monitors=None):
+    def add(cls, name, monitor_name, monitor_device, width, height, freq, bpp=32,
+            disable_monitors=None, monitor_actions=None, monitor_adapter_id=""):
         p = cls.load()
+        if cls.last_error:
+            raise ValueError(cls.last_error)
         profile = {
             "id": f"p_{int(datetime.now().timestamp()*1000)}",
             "name": name, "monitor_name": monitor_name, "monitor_device": monitor_device,
+            "monitor_adapter_id": monitor_adapter_id or "",
             "width": int(width), "height": int(height), "frequency": int(freq), "bpp": int(bpp),
             "disable_monitors": disable_monitors or [],
+            "monitor_actions": dict(monitor_actions or {}),
             "created": datetime.now().strftime("%Y-%m-%d %H:%M")
         }
         p.append(profile); cls.save(p); return profile
@@ -466,27 +557,43 @@ class ProfileEngine:
     @classmethod
     def edit(cls,pid,**kw):
         p=cls.load()
+        if cls.last_error:
+            raise ValueError(cls.last_error)
         for x in p:
             if x["id"]==pid: x.update(kw); x["updated"]=datetime.now().strftime("%Y-%m-%d %H:%M")
         cls.save(p); return p
 
     @classmethod
     def delete(cls,pid):
-        p=[x for x in cls.load() if x["id"]!=pid]; cls.save(p); return p
+        p=cls.load()
+        if cls.last_error:
+            raise ValueError(cls.last_error)
+        p=[x for x in p if x["id"]!=pid]; cls.save(p); return p
 
     @classmethod
     def apply(cls, profile):
         """Apply resolution then run monitor actions (enable/disable) from the profile."""
+        saved_target = profile.get("monitor_device")
+        if not saved_target:
+            return False, "Profile has no explicit display target"
+        live = ResolutionEngine.get_displays()
+        matches = [d for d in live if (d.get("target_id") or d.get("name")) == saved_target]
+        saved_adapter = profile.get("monitor_adapter_id")
+        if saved_adapter:
+            matches = [d for d in matches if d.get("adapter_id") == saved_adapter]
+        if len(matches) != 1:
+            return False, "Saved display target is missing or ambiguous; edit the profile and choose a display"
+        device = matches[0].get("target_id") or matches[0].get("name")
         ok, msg = ResolutionEngine.apply_mode(
-            profile["monitor_device"], profile["width"], profile["height"],
+            device, profile["width"], profile["height"],
             profile["frequency"], profile.get("bpp", 32))
 
         # New-style: monitor_actions dict {iid: 'enable'|'disable'}
-        actions = profile.get("monitor_actions", {})
+        actions = dict(profile.get("monitor_actions", {}) or {})
         # Backward compat: old-style disable_monitors list
         if not actions:
             for iid in profile.get("disable_monitors", []):
-                actions[iid] = "disable"
+                actions.setdefault(iid, "disable")
 
         if actions and ok:
             # Filter: only act when desired state differs from current state
@@ -507,4 +614,6 @@ class ProfileEngine:
                 if dis_ok:             parts.append(f"Disabled {dis_ok}")
                 if en_fail or dis_fail:parts.append(f"{en_fail+dis_fail} failed (need admin)")
                 if parts:              msg += " | " + ", ".join(parts) + " monitor(s)"
+                if en_fail or dis_fail:
+                    ok = False
         return ok, msg

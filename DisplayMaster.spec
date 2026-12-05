@@ -35,5 +35,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    uac_admin=True,
+    # The legacy Python launcher does not require elevation at startup.
+    # Protected monitor operations request it only when needed.
+    uac_admin=False,
 )

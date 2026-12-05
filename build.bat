@@ -1,31 +1,30 @@
 @echo off
-title Display Master — Build EXE
-color 0B
-echo.
-echo  Building DisplayMaster.exe ...
-echo.
-pip install pyinstaller -q --upgrade
-if exist build rmdir /s /q build
-if exist dist  rmdir /s /q dist
-if exist DisplayMaster.spec del /q DisplayMaster.spec
+setlocal
+title DisplayMaster - Native Rust Build
 
-pyinstaller ^
-  --onefile ^
-  --windowed ^
-  --uac-admin ^
-  --name "DisplayMaster" ^
-  --add-data "engines.py;." ^
-  --add-data "widgets.py;." ^
-  --add-data "tabs.py;." ^
-  main.py
-
-if %errorlevel% neq 0 (
-    echo [ERROR] Build failed!
-    pause & exit /b 1
+echo Building DisplayMaster native Rust application...
+set "CARGO=cargo"
+where cargo >nul 2>nul
+if errorlevel 1 if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set "CARGO=%USERPROFILE%\.cargo\bin\cargo.exe"
+if "%CARGO%"=="cargo" where cargo >nul 2>nul
+if errorlevel 1 (
+  echo [ERROR] Rust stable and Cargo are required. Install rustup from https://rustup.rs/
+  echo The Python/Tkinter migration remains runnable with: python main.py
+  exit /b 1
 )
 
-copy /y dist\DisplayMaster.exe DisplayMaster.exe >nul
+"%CARGO%" fmt --check
+if errorlevel 1 exit /b 1
+"%CARGO%" clippy --all-targets -- -D warnings
+if errorlevel 1 exit /b 1
+"%CARGO%" test
+if errorlevel 1 exit /b 1
+"%CARGO%" build --release --features windows-integration
+if errorlevel 1 exit /b 1
+
+copy /y target\release\displaymaster.exe DisplayMaster.exe >nul
+if errorlevel 1 exit /b 1
 echo.
-echo  SUCCESS! DisplayMaster.exe is ready.
-echo.
-pause
+echo SUCCESS: DisplayMaster.exe is ready (native windowed Rust build).
+echo It runs as a standard user and requests elevation only for protected device operations.
+endlocal

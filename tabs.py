@@ -24,9 +24,34 @@ class ProfileDialog(tk.Toplevel):
         self._monitors = monitors or []
         self._profile  = profile
         self._var_name = tk.StringVar(master=self, value=profile["name"] if profile else "")
-        self._var_mon  = tk.StringVar(master=self,
-                                   value=profile.get("monitor_name","") if profile else
-                                   (displays[0]["string"] if displays else ""))
+        self._display_labels = {}
+        self._display_by_label = {}
+        for index, display in enumerate(displays):
+            target = display.get("target_id") or display.get("name") or f"display-{index}"
+            base = display.get("string") or target
+            # Include the explicit live target whenever labels repeat. This
+            # keeps profile edits deterministic on systems with two identical
+            # adapters or panels.
+            label = f"{base} · {target}"
+            self._display_labels[target] = label
+            self._display_by_label[label] = display
+        profile_target = (profile or {}).get("monitor_device")
+        profile_adapter = (profile or {}).get("monitor_adapter_id")
+        selected = self._display_labels.get(profile_target)
+        if selected and profile_adapter:
+            chosen = self._display_by_label[selected]
+            if chosen.get("adapter_id") != profile_adapter:
+                selected = None
+        if selected is None and profile:
+            # Only legacy profiles without an explicit target may use the
+            # human label as a hint, and only when that hint is unique.
+            if not profile_target:
+                matches = [label for label, display in self._display_by_label.items()
+                           if display.get("string") == profile.get("monitor_name")]
+                selected = matches[0] if len(matches) == 1 else ""
+        initial_target = selected if profile else (selected or
+                         (next(iter(self._display_by_label), "") if displays else ""))
+        self._var_mon  = tk.StringVar(master=self, value=initial_target or "")
         self._var_w    = tk.StringVar(master=self, value=str(profile["width"])   if profile else "1920")
         self._var_h    = tk.StringVar(master=self, value=str(profile["height"])  if profile else "1080")
         self._var_hz   = tk.StringVar(master=self, value=str(profile["frequency"]) if profile else "60")
@@ -79,7 +104,7 @@ class ProfileDialog(tk.Toplevel):
 
         # Monitor
         self._lbl(body, "MONITOR")
-        choices = [d["string"] for d in self._displays] if self._displays else ["No displays found"]
+        choices = list(self._display_by_label) if self._displays else ["No displays found"]
         om = tk.OptionMenu(body, self._var_mon, *choices)
         om.config(font=(FONT,9), fg=TEXT, bg=CARD2, activebackground=HOVER,
                   activeforeground=TEXT, relief=tk.FLAT, bd=0, highlightthickness=0)
@@ -179,16 +204,23 @@ class ProfileDialog(tk.Toplevel):
         except ValueError:
             messagebox.showerror("Invalid", "Width / Height / Hz / BPP must be integers.", parent=self)
             return
-        mon_name   = self._var_mon.get()
-        mon_device = next((d["name"] for d in self._displays if d["string"] == mon_name),
-                          self._displays[0]["name"] if self._displays else "")
+        selected_display = self._display_by_label.get(self._var_mon.get())
+        if selected_display is None:
+            messagebox.showerror("Display changed",
+                                 "The selected display is no longer available. Refresh and choose it again.",
+                                 parent=self)
+            return
+        mon_name = selected_display.get("string", "")
+        mon_device = selected_display.get("target_id") or selected_display.get("name")
         # Collect monitor actions (skip 'none')
         actions = {iid: avar.get() for iid, avar in self._var_action.items()
                    if avar.get() != "none"}
         self.result = {
             "name": name, "monitor_name": mon_name, "monitor_device": mon_device,
+            "monitor_adapter_id": selected_display.get("adapter_id", ""),
             "width": w, "height": h, "frequency": hz, "bpp": bpp,
             "monitor_actions": actions,
+            "monitor_target_id": mon_device,
             # keep disable_monitors for backward compat
             "disable_monitors": [iid for iid, a in actions.items() if a == "disable"]
         }
@@ -202,9 +234,10 @@ class ResolutionTab(tk.Frame):
         self._toast   = toast
         self._displays = []
         self._modes    = []
-        self._sel_display = tk.StringVar()
+        self._sel_display = tk.StringVar()  # display target id, never a label
         self._filter   = tk.StringVar()
         self._sel_mode = None
+        self._has_loaded_displays = False
         self._build()
         self.after(100, self._load_displays)
 
@@ -245,22 +278,37 @@ class ResolutionTab(tk.Frame):
         self._apply_btn.pack(padx=20, pady=(0,16))
 
     def _load_displays(self):
+        previous_target = self._sel_display.get()
         self._displays = ResolutionEngine.get_displays()
         menu = self._mon_menu["menu"]; menu.delete(0,"end")
         for d in self._displays:
-            lbl = ("★ " if d["primary"] else "") + d["string"]
-            menu.add_command(label=lbl, command=lambda v=d["string"]: self._sel_display.set(v))
-        if self._displays:
-            self._sel_display.set(("★ " if self._displays[0]["primary"] else "") + self._displays[0]["string"])
+            target = d.get("target_id") or d.get("name")
+            lbl = ("★ " if d["primary"] else "") + f"{d['string']} · {target}"
+            menu.add_command(label=lbl, command=lambda v=target: self._sel_display.set(v))
+        targets = [(d.get("target_id") or d.get("name")) for d in self._displays]
+        if previous_target in targets:
+            self._sel_display.set(previous_target)
+        elif not self._has_loaded_displays and targets:
+            self._sel_display.set(next((t for d, t in zip(self._displays, targets) if d.get("primary")), targets[0]))
+        else:
+            self._sel_display.set("")
+        self._has_loaded_displays = True
         self._load_modes()
 
     def _get_device(self):
-        sel = self._sel_display.get().lstrip("★ ")
-        return next((d["name"] for d in self._displays if d["string"]==sel),
-                    self._displays[0]["name"] if self._displays else None)
+        sel = self._sel_display.get()
+        return next((d.get("target_id") or d.get("name") for d in self._displays
+                     if (d.get("target_id") or d.get("name")) == sel), None)
 
     def _load_modes(self):
         dev = self._get_device()
+        self._sel_mode = None
+        self._sel_data = None
+        if not dev:
+            self._cur_lbl.config(text="Current: select a display")
+            self._modes = []
+            self._render_modes([])
+            return
         self._modes = ResolutionEngine.get_modes(dev)
         cur = ResolutionEngine.get_current(dev)
         if cur:
@@ -276,7 +324,8 @@ class ResolutionTab(tk.Frame):
 
     def _render_modes(self, modes):
         for w in self._list_frame.inner.winfo_children(): w.destroy()
-        self._sel_mode = None; self._rows = []
+        self._sel_mode = None; self._sel_data = None; self._rows = []
+        self._apply_btn.config(state=tk.DISABLED)
         for m in modes:
             text = f"  {m['width']} × {m['height']}  @  {m['frequency']} Hz    {m['bpp']}bpp"
             row = tk.Frame(self._list_frame.inner, bg=CARD, cursor="hand2",
@@ -298,11 +347,16 @@ class ResolutionTab(tk.Frame):
             recolor(self._sel_mode, CARD, BORDER)
         recolor(row, CARD2, CYAN)
         self._sel_mode = row; self._sel_data = mode
+        self._apply_btn.config(state=tk.NORMAL)
 
     def _apply(self):
         if not hasattr(self,"_sel_data") or self._sel_data is None:
             self._toast.show("Select a resolution first", RED); return
         dev = self._get_device()
+        if not dev or self._sel_data not in self._modes:
+            self._sel_data = None
+            self._toast.show("The selected display mode is stale; choose it again", ORANGE)
+            return
         m = self._sel_data
         ok, msg = ResolutionEngine.apply_mode(dev, m["width"], m["height"], m["frequency"], m["bpp"])
         self._toast.show(msg, GREEN if ok else RED)
@@ -347,6 +401,10 @@ class ProfilesTab(tk.Frame):
         for w in self._sf.inner.winfo_children(): w.destroy()
         self._selected = None; self._cards = []
         profiles = ProfileEngine.load()
+        if ProfileEngine.last_error:
+            tk.Label(self._sf.inner, text=ProfileEngine.last_error,
+                     font=(FONT,9), fg=RED, bg=BG, wraplength=640,
+                     justify=tk.LEFT).pack(anchor=tk.W, pady=(18, 6))
         if not profiles:
             tk.Label(self._sf.inner, text="No profiles yet. Click ＋ ADD to create one.",
                      font=(FONT,10), fg=MUTED, bg=BG).pack(pady=40)
@@ -393,9 +451,14 @@ class ProfilesTab(tk.Frame):
         self.wait_window(d)
         if d.result:
             r = d.result
-            ProfileEngine.add(r["name"], r["monitor_name"], r["monitor_device"],
-                              r["width"], r["height"], r["frequency"], r["bpp"],
-                              r.get("disable_monitors", []))
+            try:
+                ProfileEngine.add(r["name"], r["monitor_name"], r["monitor_device"],
+                                  r["width"], r["height"], r["frequency"], r["bpp"],
+                                  r.get("disable_monitors", []), r.get("monitor_actions", {}),
+                                  r.get("monitor_adapter_id", ""))
+            except ValueError as exc:
+                self._toast.show(str(exc), RED)
+                return
             n_act = len(r.get("monitor_actions", {}))
             suffix = f" + {n_act} monitor action(s)" if n_act else ""
             self._toast.show(f"Profile '{r['name']}' created{suffix}", GREEN)
@@ -409,7 +472,11 @@ class ProfilesTab(tk.Frame):
         self.wait_window(d)
         if d.result:
             r = d.result
-            ProfileEngine.edit(self._selected["id"], **r)
+            try:
+                ProfileEngine.edit(self._selected["id"], **r)
+            except ValueError as exc:
+                self._toast.show(str(exc), RED)
+                return
             self._toast.show("Profile updated", GREEN)
             self._load()
 
@@ -418,7 +485,11 @@ class ProfilesTab(tk.Frame):
             self._toast.show("Select a profile first", RED); return
         if messagebox.askyesno("Delete Profile",
                                f"Delete '{self._selected['name']}'?", parent=self):
-            ProfileEngine.delete(self._selected["id"])
+            try:
+                ProfileEngine.delete(self._selected["id"])
+            except ValueError as exc:
+                self._toast.show(str(exc), RED)
+                return
             self._toast.show("Profile deleted", ORANGE)
             self._load()
 
@@ -516,8 +587,11 @@ class MonitorsTab(tk.Frame):
         else:
             btn(right,"ENABLE", lambda iid=m["instance_id"],r=row: self._toggle(iid,True,r),
                 fg=BG, bg=GREEN, pad_x=10, pad_y=5).pack(side=tk.LEFT, padx=(0,4))
-        btn(right, "⊘ UNINSTALL", lambda iid=m["instance_id"], nm=m["name"]: self._uninstall(iid, nm),
-            fg=TEXT, bg=TINT_MAROON, pad_x=8, pad_y=5).pack(side=tk.LEFT)
+        # Device removal is a separate Advanced action and is only offered
+        # for a verified non-present (ghost) PnP instance.
+        if m.get("present") is False:
+            btn(right, "⊘ CLEAN GHOST", lambda iid=m["instance_id"], nm=m["name"]: self._uninstall(iid, nm),
+                fg=TEXT, bg=TINT_MAROON, pad_x=8, pad_y=5).pack(side=tk.LEFT)
         self._sf.bind_child_scroll(row)
 
     def _toggle(self, instance_id, enable, row=None):
@@ -531,13 +605,18 @@ class MonitorsTab(tk.Frame):
     def _uninstall(self, instance_id, name):
         if not self._admin:
             self._toast.show("Need Administrator rights", RED); return
+        from engines import MonitorEngine
+        current, err = MonitorEngine.get_monitors()
+        ghost = next((m for m in current if m.get("instance_id") == instance_id), None)
+        if err or ghost is None or ghost.get("present", True) is not False:
+            self._toast.show("Ghost cleanup requires a fresh verified non-present device", ORANGE)
+            return
         if not messagebox.askyesno("Uninstall Monitor",
                                     f"Remove '{name}' from Device Manager?\n\n"
                                     f"This will uninstall the ghost/phantom entry.\n"
                                     f"The device will re-appear if plugged in again.",
                                     parent=self):
             return
-        from engines import MonitorEngine
         ok, msg = MonitorEngine.remove_device(instance_id)
         self._toast.show(msg, GREEN if ok else RED)
         if ok: self.after(800, self._load)
