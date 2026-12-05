@@ -49,18 +49,24 @@ impl DisplayId {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+impl fmt::Display for DisplayId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}|{}|{}|{}",
+            self.adapter, self.path, self.physical, self.pnp
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ConnectionState {
     Active,
     SoftwareDisconnected,
     Disabled,
     PhysicallyAbsent,
+    #[default]
     Unknown,
-}
-impl Default for ConnectionState {
-    fn default() -> Self {
-        Self::Unknown
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

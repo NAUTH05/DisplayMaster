@@ -9,6 +9,10 @@ pub struct Snapshot {
 
 #[derive(Debug, Error, Clone, Eq, PartialEq)]
 pub enum BackendError {
+    #[error("snapshot verification: {0}")]
+    Verification(String),
+    #[error("native display backend: {0}")]
+    Native(String),
     #[error("display target {0} is not present")]
     NotFound(String),
     #[error("display target {0} is not active")]
@@ -31,6 +35,29 @@ pub enum BackendError {
 pub trait DisplayBackend {
     fn enumerate(&self) -> Vec<DisplayState>;
     fn snapshot(&self) -> Snapshot;
+    /// Fallible enumeration for adapters that must query the operating system.
+    /// Callers making safety decisions must not turn a failed query into an
+    /// empty display list.
+    fn try_enumerate(&self) -> Result<Vec<DisplayState>, BackendError> {
+        Ok(self.enumerate())
+    }
+    /// Capture the state that a temporary operation will restore. Native
+    /// adapters can override this to retain their complete topology records.
+    fn try_snapshot(&self) -> Result<Snapshot, BackendError> {
+        self.try_enumerate().map(|displays| Snapshot { displays })
+    }
+    /// Re-read all state that the snapshot represents. Native adapters must
+    /// additionally verify captured settings not exposed by `DisplayState`,
+    /// such as exact PnP enablement and a touched persisted topology database.
+    fn verify_snapshot(&self, snapshot: &Snapshot) -> Result<(), BackendError> {
+        let observed = self.try_enumerate()?;
+        let differences = crate::lifecycle::verification_errors(snapshot, &observed);
+        if differences.is_empty() {
+            Ok(())
+        } else {
+            Err(BackendError::Verification(differences.join("; ")))
+        }
+    }
     fn set_mode(&mut self, id: &DisplayId, mode: &Mode) -> Result<(), BackendError>;
     fn set_monitor_action(
         &mut self,

@@ -44,8 +44,176 @@ class DISPLAY_DEVICE(ctypes.Structure):
         ("DeviceID",ctypes.c_wchar*128),("DeviceKey",ctypes.c_wchar*128),
     ]
 
+# Fixed-width CCD/SetupAPI structures used only by the read-only safety query.
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+class _RATIONAL(ctypes.Structure):
+    _fields_ = [("Numerator", ctypes.c_uint32), ("Denominator", ctypes.c_uint32)]
+
+class _PATH_SOURCE(ctypes.Structure):
+    _fields_ = [("adapterId", _LUID), ("id", ctypes.c_uint32),
+                ("modeInfoIdx", ctypes.c_uint32), ("statusFlags", ctypes.c_uint32)]
+
+class _PATH_TARGET(ctypes.Structure):
+    _fields_ = [("adapterId", _LUID), ("id", ctypes.c_uint32),
+                ("modeInfoIdx", ctypes.c_uint32), ("outputTechnology", ctypes.c_uint32),
+                ("rotation", ctypes.c_uint32), ("scaling", ctypes.c_uint32),
+                ("refreshRate", _RATIONAL), ("scanLineOrdering", ctypes.c_uint32),
+                ("targetAvailable", ctypes.c_int32), ("statusFlags", ctypes.c_uint32)]
+
+class _PATH_INFO(ctypes.Structure):
+    _fields_ = [("sourceInfo", _PATH_SOURCE), ("targetInfo", _PATH_TARGET),
+                ("flags", ctypes.c_uint32)]
+
+class _SOURCE_MODE(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_uint32), ("height", ctypes.c_uint32),
+                ("pixelFormat", ctypes.c_uint32), ("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+
+class _MODE_UNION(ctypes.Union):
+    _fields_ = [("sourceMode", _SOURCE_MODE), ("storage", ctypes.c_uint64 * 6)]
+
+class _MODE_INFO(ctypes.Structure):
+    _anonymous_ = ("mode",)
+    _fields_ = [("infoType", ctypes.c_uint32), ("id", ctypes.c_uint32),
+                ("adapterId", _LUID), ("mode", _MODE_UNION)]
+
+class _DEVICE_INFO_HEADER(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("size", ctypes.c_uint32),
+                ("adapterId", _LUID), ("id", ctypes.c_uint32)]
+
+class _TARGET_NAME(ctypes.Structure):
+    _fields_ = [("header", _DEVICE_INFO_HEADER), ("flags", ctypes.c_uint32),
+                ("outputTechnology", ctypes.c_uint32),
+                ("edidManufactureId", ctypes.c_uint16), ("edidProductCodeId", ctypes.c_uint16),
+                ("connectorInstance", ctypes.c_uint32),
+                ("monitorFriendlyDeviceName", ctypes.c_wchar * 64),
+                ("monitorDevicePath", ctypes.c_wchar * 128)]
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+class _DEVICE_INTERFACE_DATA(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("InterfaceClassGuid", _GUID),
+                ("Flags", ctypes.c_uint32), ("Reserved", ctypes.c_size_t)]
+
+class _DEVICE_INFO_DATA(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("ClassGuid", _GUID),
+                ("DevInst", ctypes.c_uint32), ("Reserved", ctypes.c_size_t)]
+
 # ── Resolution Engine ──────────────────────────────────────────────────
 class ResolutionEngine:
+    @staticmethod
+    def _monitor_instance_id(device_path):
+        """Resolve a CCD monitor interface through SetupAPI, never its label/model."""
+        setup = ctypes.WinDLL("setupapi", use_last_error=True)
+        setup.SetupDiCreateDeviceInfoList.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        setup.SetupDiCreateDeviceInfoList.restype = ctypes.c_void_p
+        setup.SetupDiOpenDeviceInterfaceW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                                     ctypes.c_uint32, ctypes.POINTER(_DEVICE_INTERFACE_DATA)]
+        setup.SetupDiOpenDeviceInterfaceW.restype = ctypes.c_int32
+        setup.SetupDiGetDeviceInterfaceDetailW.argtypes = [ctypes.c_void_p,
+            ctypes.POINTER(_DEVICE_INTERFACE_DATA), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(_DEVICE_INFO_DATA)]
+        setup.SetupDiGetDeviceInterfaceDetailW.restype = ctypes.c_int32
+        setup.SetupDiGetDeviceInstanceIdW.argtypes = [ctypes.c_void_p,
+            ctypes.POINTER(_DEVICE_INFO_DATA), ctypes.c_wchar_p, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32)]
+        setup.SetupDiGetDeviceInstanceIdW.restype = ctypes.c_int32
+        setup.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+        setup.SetupDiDestroyDeviceInfoList.restype = ctypes.c_int32
+        handle = setup.SetupDiCreateDeviceInfoList(None, None)
+        if handle in (None, ctypes.c_void_p(-1).value):
+            raise OSError(ctypes.get_last_error(), "Could not open monitor device information")
+        try:
+            interface = _DEVICE_INTERFACE_DATA()
+            interface.cbSize = ctypes.sizeof(interface)
+            if not setup.SetupDiOpenDeviceInterfaceW(handle, device_path, 0, ctypes.byref(interface)):
+                raise OSError(ctypes.get_last_error(), "Could not resolve active monitor interface")
+            required = ctypes.c_uint32()
+            setup.SetupDiGetDeviceInterfaceDetailW(handle, ctypes.byref(interface), None,
+                                                   0, ctypes.byref(required), None)
+            if required.value < 6 or required.value > 65536:
+                raise OSError("Unknown active monitor interface details")
+            detail = ctypes.create_string_buffer(required.value)
+            # SP_DEVICE_INTERFACE_DETAIL_DATA_W has an architecture-specific cbSize.
+            ctypes.cast(detail, ctypes.POINTER(ctypes.c_uint32))[0] = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+            device = _DEVICE_INFO_DATA()
+            device.cbSize = ctypes.sizeof(device)
+            if not setup.SetupDiGetDeviceInterfaceDetailW(handle, ctypes.byref(interface), detail,
+                    required.value, None, ctypes.byref(device)):
+                raise OSError(ctypes.get_last_error(), "Could not read active monitor identity")
+            instance_id = ctypes.create_unicode_buffer(512)
+            if not setup.SetupDiGetDeviceInstanceIdW(handle, ctypes.byref(device), instance_id,
+                                                      len(instance_id), None):
+                raise OSError(ctypes.get_last_error(), "Could not read active monitor instance ID")
+            if not instance_id.value:
+                raise OSError("Active monitor instance ID is empty")
+            return instance_id.value
+        finally:
+            setup.SetupDiDestroyDeviceInfoList(handle)
+
+    @staticmethod
+    def get_active_display_paths():
+        """Return verified usable CCD paths and exact PnP IDs, or an explicit error.
+
+        This is a read-only QueryDisplayConfig snapshot. A PnP device being
+        enabled is deliberately insufficient evidence of a working display.
+        """
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            uint_ptr = ctypes.POINTER(ctypes.c_uint32)
+            user32.GetDisplayConfigBufferSizes.argtypes = [ctypes.c_uint32, uint_ptr, uint_ptr]
+            user32.GetDisplayConfigBufferSizes.restype = ctypes.c_int32
+            user32.QueryDisplayConfig.argtypes = [ctypes.c_uint32, uint_ptr,
+                ctypes.POINTER(_PATH_INFO), uint_ptr, ctypes.POINTER(_MODE_INFO), ctypes.c_void_p]
+            user32.QueryDisplayConfig.restype = ctypes.c_int32
+            user32.DisplayConfigGetDeviceInfo.argtypes = [ctypes.POINTER(_DEVICE_INFO_HEADER)]
+            user32.DisplayConfigGetDeviceInfo.restype = ctypes.c_int32
+            # A hotplug between the size query and snapshot can grow the arrays.
+            for _ in range(3):
+                path_count, mode_count = ctypes.c_uint32(), ctypes.c_uint32()
+                code = user32.GetDisplayConfigBufferSizes(2, ctypes.byref(path_count), ctypes.byref(mode_count))
+                if code:
+                    return [], f"GetDisplayConfigBufferSizes failed (code {code})"
+                if path_count.value > 10000 or mode_count.value > 20000:
+                    return [], "Active display-path counts are invalid"
+                paths = (_PATH_INFO * path_count.value)()
+                modes = (_MODE_INFO * mode_count.value)()
+                code = user32.QueryDisplayConfig(2, ctypes.byref(path_count), paths,
+                                                 ctypes.byref(mode_count), modes, None)
+                if code == 122:  # ERROR_INSUFFICIENT_BUFFER: retry the entire snapshot.
+                    continue
+                if code:
+                    return [], f"QueryDisplayConfig failed (code {code})"
+                result = []
+                for entry in paths[:path_count.value]:
+                    source = entry.sourceInfo
+                    index = source.modeInfoIdx
+                    if not (entry.flags & 1) or not entry.targetInfo.targetAvailable or index >= mode_count.value:
+                        return [], "Active display-path usability is unknown"
+                    mode = modes[index]
+                    if (mode.infoType != 1 or mode.id != source.id or
+                            mode.adapterId.LowPart != source.adapterId.LowPart or
+                            mode.adapterId.HighPart != source.adapterId.HighPart or
+                            not mode.sourceMode.width or not mode.sourceMode.height):
+                        return [], "Active display source mode is unknown"
+                    name = _TARGET_NAME()
+                    name.header.type = 2  # DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME
+                    name.header.size = ctypes.sizeof(name)
+                    name.header.adapterId = entry.targetInfo.adapterId
+                    name.header.id = entry.targetInfo.id
+                    code = user32.DisplayConfigGetDeviceInfo(ctypes.byref(name.header))
+                    if code or not name.monitorDevicePath:
+                        return [], f"Active monitor identity query failed (code {code})"
+                    result.append({"instance_id": ResolutionEngine._monitor_instance_id(name.monitorDevicePath),
+                                   "width": mode.sourceMode.width, "height": mode.sourceMode.height})
+                return result, None
+            return [], "Active display paths kept changing; refresh and try again"
+        except Exception as exc:
+            return [], f"Active display-path enumeration failed: {exc}"
+
     @staticmethod
     def get_displays():
         displays=[]; i=0
@@ -357,6 +525,8 @@ class MonitorEngine:
             "ConvertTo-Json -Depth 3"
         )
         out, err, code = cls._ps(cmd)
+        if code != 0:
+            return [], err or f"Monitor enumeration failed (code {code})"
         if not out:
             return [], err or "No output"
         try:
@@ -370,15 +540,20 @@ class MonitorEngine:
                     continue
                 err_code = d.get("ConfigManagerErrorCode", -1)
                 present = d.get("Present")
-                enabled = err_code != 22
-                state = "enabled" if enabled else "disabled"
+                # Missing/problem states must not masquerade as a known usable
+                # device when the destructive-operation guard reads this data.
+                if not isinstance(err_code, int) or isinstance(err_code, bool):
+                    err_code = -1
+                enabled = True if err_code == 0 else False if err_code == 22 else None
+                present = present if isinstance(present, bool) else None
+                state = "unknown" if enabled is None else "enabled" if enabled else "disabled"
                 if present is False:
                     state = "non_present"
                 candidate = {
                     "name":        d.get("FriendlyName") or "Unknown Monitor",
                     "instance_id": iid,
                     "status":      d.get("Status", "Unknown"),
-                    "present":     present is not False,
+                    "present":     present,
                     "connection_state": state,
                     "enabled":     enabled,
                 }
@@ -401,50 +576,123 @@ class MonitorEngine:
     @classmethod
     def set_batch(cls, actions_dict):
         """
-        Run multiple enable/disable operations in ONE PowerShell call.
+        Enable replacements, verify active paths, then safely disable targets.
         actions_dict: {instance_id: 'enable' | 'disable'}
         Returns:      {instance_id: (success: bool, message: str)}
         """
         if not actions_dict:
             return {}
-        # Evaluate the complete operation before touching the host.  Never
-        # leave the user with zero enabled monitor devices.
-        monitors, _ = cls.get_monitors()
-        current = {m.get("instance_id"): bool(m.get("enabled")) and m.get("present", True)
-                   for m in monitors}
-        enabled_now = sum(1 for value in current.values() if value)
-        disabling = sum(1 for iid, action in actions_dict.items()
-                        if action == "disable" and current.get(iid) is True)
-        enabling = sum(1 for iid, action in actions_dict.items()
-                       if action == "enable" and current.get(iid) is False)
-        if enabled_now and disabling >= enabled_now and enabling == 0:
-            return {iid: (False, "Refused: operation would disable the last usable display")
-                    for iid in actions_dict}
-        # Enable replacement devices before disabling old ones.
-        actions_dict = dict(sorted(actions_dict.items(),
-                                   key=lambda item: 0 if item[1] == "enable" else 1))
+        if (any(not isinstance(iid, str) or not iid or action not in ("enable", "disable")
+                for iid, action in actions_dict.items()) or
+                len({iid.casefold() for iid in actions_dict}) != len(actions_dict)):
+            return {iid: (False, "Refused: invalid or ambiguous monitor action") for iid in actions_dict}
+        enables = {iid: action for iid, action in actions_dict.items() if action == "enable"}
+        disables = {iid: action for iid, action in actions_dict.items() if action == "disable"}
+        disable_ids = {iid.casefold() for iid in disables}
+        if disables:
+            active, known, error = cls._usable_display_ids()
+            if not error and any(iid.casefold() not in known for iid in actions_dict):
+                error = "Requested monitor identity is missing from the current inventory"
+            if not error and not (active - disable_ids) and not enables:
+                error = "Operation would disable the last usable display"
+            if error:
+                return {iid: (False, f"Refused: {error}") for iid in actions_dict}
+
+        results = cls._run_state_actions(enables) if enables else {}
+        if not disables:
+            return results
+        if any(not results[iid][0] for iid in enables):
+            results.update({iid: (False, "Refused: replacement Enable failed; no Disable dispatched")
+                            for iid in disables})
+            return results
+        # Re-read BOTH inventories after Enable, and again before each Disable.
+        # An enabled PnP entry without a positive-size active CCD path does not
+        # count as a replacement, even when its command returned success.
+        for iid in disables:
+            active, known, error = cls._usable_display_ids()
+            missing_replacements = [target for target in enables if target.casefold() not in active]
+            if not error and missing_replacements:
+                error = "Replacement Enable succeeded, but no usable active display path was verified"
+            if not error and iid.casefold() not in known:
+                error = "Requested monitor disappeared from the current inventory"
+            if not error and not (active - disable_ids):
+                error = "Operation would disable the last usable display"
+            if error:
+                for target in disables:
+                    results.setdefault(target, (False, f"Refused: {error}"))
+                return results
+            result = cls._run_state_actions({iid: "disable"})
+            results.update(result)
+            if not result[iid][0]:
+                for target in disables:
+                    results.setdefault(target, (False, "Refused: previous Disable failed; batch stopped"))
+                return results
+        return results
+
+    @classmethod
+    def _usable_display_ids(cls):
+        """Fail closed when either inventory cannot establish usable identities."""
+        try:
+            monitors, error = cls.get_monitors()
+            if error:
+                return set(), set(), f"Monitor enumeration failed: {error}"
+            known = {}
+            for monitor in monitors:
+                iid = monitor.get("instance_id")
+                if not isinstance(iid, str) or not iid or iid.casefold() in known:
+                    return set(), set(), "Monitor inventory has unknown or ambiguous identities"
+                if (not isinstance(monitor.get("present"), bool) or
+                        (monitor["present"] and not isinstance(monitor.get("enabled"), bool))):
+                    return set(), set(), "Monitor presence or enabled state is unknown"
+                known[iid.casefold()] = monitor
+            paths, error = ResolutionEngine.get_active_display_paths()
+            if error:
+                return set(), set(known), error
+            active = set()
+            for path in paths:
+                iid = path.get("instance_id", "").casefold()
+                monitor = known.get(iid)
+                if (not monitor or monitor.get("present") is not True or
+                        monitor.get("enabled") is not True or
+                        path.get("width", 0) <= 0 or path.get("height", 0) <= 0):
+                    return set(), set(known), "Active display-path usability or identity is unknown"
+                active.add(iid)
+            if not active:
+                return set(), set(known), "No usable active display path was verified"
+            return active, set(known), None
+        except Exception as exc:
+            return set(), set(), f"Display-state verification failed: {exc}"
+
+    @classmethod
+    def _run_state_actions(cls, actions_dict):
+        """Dispatch one phase and require explicit success plus a zero exit code."""
         lines = []
         for iid, action in actions_dict.items():
             verb    = "Enable" if action == "enable" else "Disable"
-            safe    = iid.replace("`", "``").replace('"', '`"')
+            safe    = iid.replace("'", "''")
             lines.append(
-                f'try {{ {verb}-PnpDevice -InstanceId "{safe}" -Confirm:$false '
-                f'-ErrorAction Stop; Write-Output "OK|{safe}" }} '
-                f'catch {{ Write-Output "ERR|{safe}|$($_.Exception.Message)" }}'
+                f"try {{ {verb}-PnpDevice -InstanceId '{safe}' -Confirm:$false "
+                f"-ErrorAction Stop; Write-Output 'OK|{safe}' }} "
+                f"catch {{ Write-Output ('ERR|{safe}|' + $_.Exception.Message) }}"
             )
         script = "; ".join(lines)
         out, err, code = cls._ps(script)
+        if code != 0:
+            return {iid: (False, err or f"Monitor operation failed (code {code})") for iid in actions_dict}
         results = {}
+        requested = {iid.casefold(): iid for iid in actions_dict}
         for line in (out or "").splitlines():
             line = line.strip()
             if line.startswith("OK|"):
-                found_iid = line[3:]
-                results[found_iid] = (True, "OK")
+                found_iid = requested.get(line[3:].casefold())
+                if found_iid:
+                    results[found_iid] = (True, "OK")
             elif line.startswith("ERR|"):
                 parts = line.split("|", 2)
-                found_iid = parts[1] if len(parts) > 1 else ""
+                found_iid = requested.get(parts[1].casefold()) if len(parts) > 1 else None
                 emsg      = parts[2] if len(parts) > 2 else "Failed"
-                results[found_iid] = (False, emsg)
+                if found_iid:
+                    results[found_iid] = (False, emsg)
         # Fill in any that got no output (shouldn't happen, but be safe)
         for iid in actions_dict:
             if iid not in results:
@@ -453,7 +701,7 @@ class MonitorEngine:
 
     @classmethod
     def set_all(cls, enable, monitors):
-        """Enable or disable all monitors in one PowerShell call."""
+        """Enable monitors or pass a disable batch through the safety guard."""
         actions = {m["instance_id"]: ("enable" if enable else "disable") for m in monitors}
         batch   = cls.set_batch(actions)
         return [(m["name"], *batch.get(m["instance_id"], (False, "No result")))

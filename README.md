@@ -1,31 +1,47 @@
 # DisplayMaster
 
-DisplayMaster is migrating from the original Python/Tkinter utility to a native Rust desktop application. The native target uses Rust stable, Slint, and generated bindings from Microsoft's `windows` crate. The Python application remains available while the migration is validated on real Windows hardware.
+DisplayMaster is migrating from the original Python/Tkinter utility to a native Rust/Slint Windows desktop application. The native application now discovers real Windows display paths by default. The Python application remains available while native write workflows are validated on hardware.
 
 ## Run and build
 
 From PowerShell in this directory:
 
 ```powershell
-# Native Slint application
-cargo run
+# Native Slint application: real Windows discovery, no writes at startup
+cargo run --features windows-integration
+
+# Explicit simulated demo (never changes Windows displays)
+cargo run -- --demo
 
 # Native regression suite (uses the fake display/device backend)
-cargo test
+cargo test --all-targets --features windows-integration
+python -m unittest discover -s tests -v
 
 # Formatting and lint checks
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features windows-integration -- -D warnings
 
 # Windowed release executable (no console window)
 cargo build --release --features windows-integration
-Copy-Item .\target\release\displaymaster.exe .\DisplayMaster.exe -Force
+& .\target\release\displaymaster.exe
+
+# Read-only discovery report; adds --smoke-ui for a six-second UI/Refresh smoke
+& .\target\release\displaymaster.exe --discovery-smoke .\discovery.json
 
 # Legacy migration UI
 python .\main.py
 ```
 
-`build.bat` runs the format check, Clippy, tests, and release build, then copies `target\release\displaymaster.exe` to `DisplayMaster.exe`. The Rust executable runs as a standard user. The native UI currently uses the fake backend; protected device operations and per-operation elevation remain to be implemented.
+Native Windows x64 uses the MSVC Rust toolchain selected by `rust-toolchain.toml`. Install Visual Studio C++ Build Tools (Desktop development with C++) and a Windows SDK. `build.bat` runs formatting, production-feature Clippy/tests, Python regression tests, and the release build. It preserves any existing root `DisplayMaster.exe`; the native output is `target\release\displaymaster.exe`. The application runs as a standard user and requests elevation only for a protected PnP operation.
+
+## Native workflows
+
+- Displays shows the real map, current modes, supported mode picker, primary state, positions, and exact adapter/target/PnP identity. Startup and Refresh only read Windows state. Selection follows stable identity across refreshes; missing selections are cleared.
+- Apply mode, Primary, Extend, per-pair Clone, and Disconnect/Reconnect use a single pending Keep/Revert operation with its own snapshot and ID. An old timeout cannot affect a newer operation. Unconfirmed changes revert after 15 seconds; restoration is reported only after fresh verification. Close also attempts verified restoration before hiding a pending operation.
+- Profiles supports New, editing the name/exact target/mode and per-instance No change/Enable/Disable actions, Save draft, persisted preview, Apply saved, and Delete. Select a target and mode on Displays before saving. Apply reads the saved entry again and checks current hardware; unsaved edits are not applied. An existing `display_profiles.json` in the working directory or next to the executable is reused for portable/legacy compatibility. Otherwise the default is `%LOCALAPPDATA%\DisplayMaster\display_profiles.json`; its directory is created only on Save. Override the path with `--profiles <path>`. Existing legacy profiles are migrated with a backup; malformed files are never silently replaced.
+- Advanced shows present and non-present PnP instances, problem codes, and the exact selected instance ID. Enable/Disable uses Keep/Revert; an active, usable surviving Windows display path is required before Disable. Removal is restricted to a verified ghost, requires explicit authorization, and is irreversible. Refresh invalidates the advanced authorization checkbox. Device results, cancellation, restart requirements, and restore failures appear in the status panel.
+
+The legacy Python batch guard also fails closed if monitor inventory or usable Windows path state is unknown. Replacing a display requires successful Enable plus a fresh active Windows path for the replacement before any Disable command is sent; an enabled PnP entry alone does not satisfy this check.
 
 ## Manual Windows checklist
 
@@ -41,4 +57,8 @@ python .\main.py
 
 The automated suite never changes the host display configuration or removes hardware; it uses the fake backend.
 
-The current native UI runs against the fake backend while the generated Windows display-path query is integrated. The existing Python UI remains the hardware-backed path during this migration; real Windows validation is required before replacing it as the default launcher.
+Read-only discovery and build validation do not validate disruptive hardware operations. Complete the checklist above on recoverable hardware before replacing the legacy launcher.
+
+Per-pair cloning currently supports targets on the same graphics adapter. Cross-adapter cloning is rejected explicitly. Global Windows projection presets (PC screen only, Duplicate all, and Second screen only) remain a migration parity gap; use the explicit per-target workflows above.
+
+See [the December 5, 2026 Windows verification report](docs/verification-2026-12-05.md) for commands actually run, results, the release artifact hash, and remaining hardware validation.

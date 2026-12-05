@@ -22,7 +22,7 @@ pub struct OperationOutcome {
     pub rollback_errors: Vec<String>,
 }
 impl OperationOutcome {
-    fn success(applied: Vec<String>) -> Self {
+    pub fn success(applied: Vec<String>) -> Self {
         Self {
             status: OperationStatus::Success,
             applied,
@@ -30,7 +30,7 @@ impl OperationOutcome {
             rollback_errors: vec![],
         }
     }
-    fn failure(
+    pub fn failure(
         status: OperationStatus,
         applied: Vec<String>,
         errors: Vec<String>,
@@ -88,9 +88,25 @@ pub enum ApplyError {
 /// disables, and the entire operation is preflighted against the current set
 /// of usable displays. Per-device failures are reported instead of swallowed.
 pub fn apply_profile<B: DisplayBackend>(backend: &mut B, plan: &ProfilePlan) -> OperationOutcome {
-    let before = backend.enumerate();
+    let before = match backend.try_enumerate() {
+        Ok(displays) => displays,
+        Err(error) => {
+            return OperationOutcome::failure(
+                OperationStatus::Failure,
+                vec![],
+                vec![format!("preflight enumeration: {error}")],
+                vec![],
+            )
+        }
+    };
     let target = match before.iter().find(|d| d.id == plan.target) {
-        Some(d) if d.usable() && d.supports(&plan.mode) => d,
+        Some(d)
+            if d.supports(&plan.mode)
+                && (d.usable()
+                    || plan.monitor_actions.get(&d.id) == Some(&MonitorAction::Enable)) =>
+        {
+            d
+        }
         Some(_) => {
             return OperationOutcome::failure(
                 OperationStatus::Failure,
@@ -116,6 +132,25 @@ pub fn apply_profile<B: DisplayBackend>(backend: &mut B, plan: &ProfilePlan) -> 
     for (id, action) in &plan.monitor_actions {
         match action {
             MonitorAction::Enable => {
+                if !before.iter().any(|display| {
+                    display.id == *id
+                        && matches!(
+                            display.connection,
+                            crate::ConnectionState::Active
+                                | crate::ConnectionState::SoftwareDisconnected
+                                | crate::ConnectionState::Disabled
+                        )
+                        && (display.current_mode.is_some() || !display.supported_modes.is_empty())
+                }) {
+                    return OperationOutcome::failure(
+                        OperationStatus::Failure,
+                        vec![],
+                        vec![format!(
+                            "enable target {id} is absent or has no usable mode"
+                        )],
+                        vec![],
+                    );
+                }
                 projected_usable.insert(id.clone());
             }
             MonitorAction::Disable => {
@@ -135,24 +170,77 @@ pub fn apply_profile<B: DisplayBackend>(backend: &mut B, plan: &ProfilePlan) -> 
     let _ = target;
     let mut applied = Vec::new();
     let mut errors = Vec::new();
-    if let Err(e) = backend.set_mode(&plan.target, &plan.mode) {
-        errors.push(format!("mode: {e}"));
-    } else {
-        applied.push(format!("mode:{}", plan.target.key()));
-    }
     // Explicitly stage enables first so a replacement becomes usable before
-    // any old display is disconnected.
-    let mut actions = plan.monitor_actions.iter().collect::<Vec<_>>();
-    actions.sort_by_key(|(_, action)| {
-        if **action == MonitorAction::Enable {
-            0
-        } else {
-            1
-        }
-    });
-    for (id, action) in actions {
-        if *action == MonitorAction::None {
+    // the mode is applied or any old display is disconnected.
+    let mut enable_failed = false;
+    for (id, action) in &plan.monitor_actions {
+        if *action != MonitorAction::Enable {
             continue;
+        }
+        match backend.set_monitor_action(id, *action) {
+            Ok(()) => applied.push(format!("action:{id}:{action:?}")),
+            Err(error) => {
+                enable_failed = true;
+                errors.push(format!("action:{id}: {error}"));
+            }
+        }
+    }
+    // A disconnected target is legal only when this plan enabled that exact
+    // identity, and fresh discovery confirms that the enable really succeeded.
+    match backend.try_enumerate() {
+        Ok(current)
+            if current.iter().any(|display| {
+                display.id == plan.target && display.usable() && display.supports(&plan.mode)
+            }) =>
+        {
+            match backend.set_mode(&plan.target, &plan.mode) {
+                Ok(()) => applied.push(format!("mode:{}", plan.target.key())),
+                Err(error) => errors.push(format!("mode: {error}")),
+            }
+        }
+        Ok(_) => errors.push(
+            "mode: target is not usable or requested mode is no longer supported after enables"
+                .into(),
+        ),
+        Err(error) => errors.push(format!(
+            "mode: could not verify target after enables: {error}"
+        )),
+    }
+    for (id, action) in &plan.monitor_actions {
+        if *action != MonitorAction::Disable {
+            continue;
+        }
+        if *action == MonitorAction::Disable {
+            if enable_failed {
+                errors.push(format!(
+                    "action:{id}: disable skipped because a replacement display failed to enable"
+                ));
+                continue;
+            }
+            // An enable call may return successfully before the display is
+            // actually usable. Re-read before every disable instead of trusting
+            // the projected preflight set or an earlier API return value.
+            match backend.try_enumerate() {
+                Ok(current) => {
+                    let removing_usable = current
+                        .iter()
+                        .any(|display| display.id == *id && display.usable());
+                    if removing_usable
+                        && current.iter().filter(|display| display.usable()).count() <= 1
+                    {
+                        errors.push(format!(
+                            "action:{id}: would disable the last usable display"
+                        ));
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    errors.push(format!(
+                        "action:{id}: could not verify safe disable: {error}"
+                    ));
+                    continue;
+                }
+            }
         }
         match backend.set_monitor_action(id, *action) {
             Ok(()) => applied.push(format!("action:{id}:{action:?}")),
@@ -174,7 +262,17 @@ pub fn apply_topology<B: DisplayBackend>(
     backend: &mut B,
     action: &TopologyAction,
 ) -> OperationOutcome {
-    let snapshot = backend.snapshot();
+    let snapshot = match backend.try_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return OperationOutcome::failure(
+                OperationStatus::Failure,
+                vec![],
+                vec![format!("could not capture topology before apply: {error}")],
+                vec![],
+            )
+        }
+    };
     let result = match action {
         TopologyAction::Clone { source, target } => backend
             .clone_pair(source, target)
@@ -200,7 +298,17 @@ where
     B: DisplayBackend,
     F: FnOnce(&mut B) -> OperationOutcome,
 {
-    let snapshot = backend.snapshot();
+    let snapshot = match backend.try_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return OperationOutcome::failure(
+                OperationStatus::Failure,
+                vec![],
+                vec![format!("could not capture state before apply: {error}")],
+                vec![],
+            )
+        }
+    };
     let mut outcome = operation(backend);
     if !keep_changes
         && matches!(
@@ -208,15 +316,15 @@ where
             OperationStatus::Success | OperationStatus::PartialSuccess
         )
     {
-        let rollback_result = backend.restore(&snapshot);
+        let rollback_result = crate::lifecycle::restore_snapshot_verified(backend, &snapshot);
         match rollback_result {
             Ok(()) => {
                 outcome.status = OperationStatus::RolledBack;
-                outcome.applied.push("rollback".into());
+                outcome.applied.push("rollback verified".into());
             }
-            Err(e) => {
+            Err(errors) => {
                 outcome.status = OperationStatus::RollbackFailure;
-                outcome.rollback_errors.push(e.to_string());
+                outcome.rollback_errors.extend(errors);
             }
         }
     }
@@ -228,13 +336,13 @@ fn rollback<B: DisplayBackend>(
     snapshot: Snapshot,
     errors: Vec<String>,
 ) -> OperationOutcome {
-    match backend.restore(&snapshot) {
+    match crate::lifecycle::restore_snapshot_verified(backend, &snapshot) {
         Ok(()) => OperationOutcome::failure(OperationStatus::RolledBack, vec![], errors, vec![]),
-        Err(e) => OperationOutcome::failure(
+        Err(rollback_errors) => OperationOutcome::failure(
             OperationStatus::RollbackFailure,
             vec![],
             errors,
-            vec![e.to_string()],
+            rollback_errors,
         ),
     }
 }
@@ -290,6 +398,72 @@ mod tests {
         assert!(!out.errors.is_empty());
     }
     #[test]
+    fn failed_replacement_enable_never_disables_current_display() {
+        let mut replacement = d("b");
+        replacement.connection = ConnectionState::Disabled;
+        replacement.enabled = false;
+        replacement.current_mode = None;
+        let mut be = FakeBackend::new(vec![d("a"), replacement]);
+        be.fail_action_for(id("b"));
+        let plan = ProfilePlan {
+            target: id("a"),
+            mode: Mode::new(1920, 1080, 60, 32),
+            monitor_actions: BTreeMap::from([
+                (id("a"), MonitorAction::Disable),
+                (id("b"), MonitorAction::Enable),
+            ]),
+        };
+        let outcome = apply_profile(&mut be, &plan);
+        assert_eq!(outcome.status, OperationStatus::PartialSuccess);
+        assert!(be.state(&id("a")).unwrap().usable());
+        assert!(outcome
+            .errors
+            .iter()
+            .any(|error| error.contains("disable skipped")));
+    }
+
+    #[test]
+    fn absent_replacement_is_rejected_before_any_change() {
+        let mut absent = d("b");
+        absent.connection = ConnectionState::PhysicallyAbsent;
+        absent.enabled = false;
+        absent.current_mode = None;
+        let mut be = FakeBackend::new(vec![d("a"), absent]);
+        let before = be.snapshot();
+        let plan = ProfilePlan {
+            target: id("a"),
+            mode: Mode::new(2560, 1440, 144, 32),
+            monitor_actions: BTreeMap::from([
+                (id("a"), MonitorAction::Disable),
+                (id("b"), MonitorAction::Enable),
+            ]),
+        };
+        let outcome = apply_profile(&mut be, &plan);
+        assert_eq!(outcome.status, OperationStatus::Failure);
+        assert_eq!(be.snapshot(), before);
+    }
+
+    #[test]
+    fn inactive_target_is_enabled_before_applying_its_mode() {
+        let mut target = d("b");
+        target.connection = ConnectionState::Disabled;
+        target.enabled = false;
+        target.current_mode = None;
+        let mut be = FakeBackend::new(vec![d("a"), target]);
+        let desired = Mode::new(2560, 1440, 144, 32);
+        let plan = ProfilePlan {
+            target: id("b"),
+            mode: desired.clone(),
+            monitor_actions: BTreeMap::from([(id("b"), MonitorAction::Enable)]),
+        };
+        assert_eq!(
+            apply_profile(&mut be, &plan).status,
+            OperationStatus::Success
+        );
+        assert_eq!(be.state(&id("b")).unwrap().current_mode, Some(desired));
+        assert!(be.state(&id("b")).unwrap().usable());
+    }
+    #[test]
     fn stale_mode_is_rejected() {
         let a = id("a");
         let mut be = FakeBackend::new(vec![d("a")]);
@@ -319,7 +493,6 @@ mod tests {
     }
     #[test]
     fn rollback_failure_is_reported() {
-        let a = id("a");
         let mut be = FakeBackend::new(vec![d("a")]);
         be.set_restore_failure(true);
         let out = apply_with_confirmation(&mut be, false, |_| {
