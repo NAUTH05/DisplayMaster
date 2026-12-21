@@ -4,7 +4,7 @@ Windows 10/11 x64 utility for resolution, monitor profiles, device management an
 
 ## Download and run
 
-Download `DisplayMaster.exe` from this repository's **Releases**. The executable embeds its egui interface and statically links the MSVC runtime. No Python, pip, Slint or installed Rust runtime is needed. PnP operations use Windows PowerShell 5.1 and `pnputil`, included in Windows.
+Download `DisplayMaster.exe` from this repository's **Releases**. The executable embeds its egui interface and statically links the MSVC runtime. No Python, pip, Slint or installed Rust runtime is needed. Only ghost removal uses Windows PowerShell 5.1 and `pnputil`, included in Windows.
 
 Run normally for display settings. Use **Run as Admin** for enable/disable/uninstall device actions. A cancelled UAC prompt keeps the original application open.
 
@@ -21,7 +21,9 @@ Run normally for display settings. Use **Run as Admin** for enable/disable/unins
 | Batch topology / phantom rows | Multi-selection, Disconnect selected, Extend selected, show phantom, hide/show hidden |
 | Python/Tkinter styling | New dark egui interface with the same four sections and accent palette |
 
-Display and reversible PnP changes use **Keep changes / Revert**, with automatic recovery after 15 seconds. The timer runs on the worker thread; Windows commands do not block the interface. Keep/Revert must finish before closing. Recovery captures the active and saved Windows display configurations and, when needed, monitor enablement. Unplugging hardware or driver/restart requirements can prevent recovery; an error remains visible and Revert can be retried. Terminating the process externally bypasses this in-process timer.
+**Apply takes effect immediately.** Windows checks mode support and saves the selection. There is no confirmation countdown or timed rollback. The status bar reports elapsed time including Windows driver calls. Multi-step changes attempt recovery only if a step fails.
+
+A direct resolution change or mode-only profile on an active display skips device inventory and full driver mode enumeration. Use Refresh to reload the complete list after connecting or disconnecting hardware. Monitor discovery and device toggles use SetupAPI and Configuration Manager. Profiles skip toggles for devices already in the requested state.
 
 Two intentional corrections to the Python behavior: **Disable secondary monitors** preserves a verified active screen instead of blindly disabling every monitor; **Duplicate primary** creates a real same-GPU clone group instead of merely overlapping screen coordinates. Global Duplicate delegates GPU selection to Windows. Every PnP instance is retained, including identical monitor models; devices are not deduplicated by model name.
 
@@ -47,15 +49,15 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 # target\x86_64-pc-windows-msvc\release\displaymaster.exe
 ```
 
-Or run `build.bat`. Unit tests only exercise serialization, profile storage, quoting and device-operation guards; they do not change the host display or PnP state. A read-only runtime report is available with `DisplayMaster.exe --discovery-smoke report.json`.
+Or run `build.bat`. Unit tests only exercise serialization, profile storage, quoting and device-operation guards; they do not change the host display or PnP state. A read-only runtime report is available with `DisplayMaster.exe --discovery-smoke report.json --check-current-mode`.
 
 ## GitHub build and automatic release
 
 `.github/workflows/windows.yml` runs formatting, Clippy, tests, release compilation and AMD64/GUI PE checks on `windows-2022`. Branch pushes and pull requests upload build artifacts. Pushing a `rust-v*` tag publishes the EXE, ZIP and SHA-256 checksums as a GitHub Release after the checks pass:
 
 ```powershell
-git tag -a rust-v2.0.0 -m 'DisplayMaster 2.0.0 Rust rewrite'
-git push origin rust-v2.0.0
+git tag -a rust-v2.0.1 -m 'DisplayMaster 2.0.1 immediate Apply'
+git push origin rust-v2.0.1
 ```
 
 No personal token or repository secret is required by the workflow; the release job uses GitHub's scoped `GITHUB_TOKEN`. Existing releases and `main` are not replaced.

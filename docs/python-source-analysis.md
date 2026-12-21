@@ -14,9 +14,9 @@ Baseline: `cd9e2f932d84521acf6a499084d9f6115cdb1c1e`, the repository's initial P
 
 - `src/model.rs`: display/mode/profile/monitor data and fail-closed PnP operation validation.
 - `src/native.rs`: Win32 enumeration, driver mode validation, primary translation, software disconnect/reconnect, CCD cloning/projection and desktop recovery snapshots.
-- `src/pnp.rs`: exact-instance PowerShell PnP operations, Unicode output, literal quoting, bounded subprocesses, checked exit/state and ghost-only removal.
+- `src/pnp.rs`: SetupAPI inventory, exact-instance Configuration Manager toggles and confirmed ghost removal via pnputil.
 - `src/profiles.rs`: compatible JSON persistence, default/portable paths, backup and atomic replacement.
-- `src/app.rs`: newly implemented egui interface and serialized Windows worker, saved-layout memory, operation confirmation and recovery.
+- `src/app.rs`: newly implemented egui interface and serialized Windows worker, saved-layout memory, immediate Apply and error recovery for multi-step operations.
 - `build.rs` / `app.manifest`: windowed native executable metadata; normal privileges by default and explicit UAC relaunch.
 - `.github/workflows/windows.yml`: tests, compilation, artifact packaging and tag-triggered release upload.
 
@@ -28,7 +28,7 @@ The Python display picker keys on adapter labels, which are not unique. The rewr
 
 Automated checks establish compilation and pure logic, not actual driver behavior. Before relying on a configuration change, verify on recoverable Windows hardware:
 
-- Single display: supported mode apply, Keep, manual Revert and timeout recovery; unsupported custom modes.
+- Single display: apply a supported mode, wait more than 15 seconds and verify it persists after closing. Check rejection of unsupported custom modes.
 - Two displays: primary translation including negative coordinates, disconnect and reconnect to saved positions, all four projection presets.
 - Three displays: clone one secondary onto the primary while the third stays extended; same-GPU restriction and global Duplicate.
 - Profiles: import old arrays, save/edit/reload, correct exact target, enabled replacement before disable, failure recovery and readonly/malformed storage.

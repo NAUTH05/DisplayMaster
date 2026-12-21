@@ -79,9 +79,9 @@ jobs:
           cat > notes.md <<EOF
           DisplayMaster rewritten from scratch in Rust from Python commit cd9e2f932d84521acf6a499084d9f6115cdb1c1e.
 
-          Download **DisplayMaster.exe** for Windows 10/11 x64, or the ZIP with README and SHA256SUMS.txt. Python and a separate Rust runtime are not required. Monitor device actions use Windows PowerShell and may require Run as Admin.
+          Download **DisplayMaster.exe** for Windows 10/11 x64, or the ZIP with README and SHA256SUMS.txt. Python and a separate Rust runtime are not required. Monitor device changes require Run as Admin.
 
-          Includes Resolution, Profiles, Monitors, Topology, Win+P presets, legacy profile import and a 15-second Keep/Revert confirmation. The previous Rust implementation is not part of this branch.
+          Apply saves changes immediately without the 15-second confirmation timer. Resolution changes skip the full device scan. Profiles use native Windows monitor controls and skip unnecessary toggles. The status bar reports elapsed time.
 
           Build validation includes formatting, Clippy, regression tests and PE architecture/subsystem inspection. Real display/PnP mutations still require hardware testing. Per-monitor cloning requires the same GPU; the global Duplicate preset delegates to Windows.
 
@@ -90,5 +90,5 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist/DisplayMaster.exe dist/DisplayMaster-windows-x64.zip dist/SHA256SUMS.txt --clobber
           else
-            gh release create "$RELEASE_TAG" dist/DisplayMaster.exe dist/DisplayMaster-windows-x64.zip dist/SHA256SUMS.txt --verify-tag --title "DisplayMaster $RELEASE_TAG - Rust rewrite" --notes-file notes.md --latest=false
+            gh release create "$RELEASE_TAG" dist/DisplayMaster.exe dist/DisplayMaster-windows-x64.zip dist/SHA256SUMS.txt --verify-tag --title "DisplayMaster $RELEASE_TAG - Immediate Apply" --notes-file notes.md --latest=false
           fi

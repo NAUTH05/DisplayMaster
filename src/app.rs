@@ -5,14 +5,13 @@ use std::{
     path::PathBuf,
     sync::mpsc,
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 const CYAN: Color32 = Color32::from_rgb(0, 212, 255);
 const GREEN: Color32 = Color32::from_rgb(46, 229, 157);
 const RED: Color32 = Color32::from_rgb(255, 77, 106);
 
-#[derive(Clone)]
 enum Operation {
     Mode(String, Mode),
     Primary(String),
@@ -23,10 +22,37 @@ enum Operation {
     Devices(BTreeMap<String, MonitorAction>),
     Profile(Profile),
 }
+fn profile_target_active(p: &Profile) -> Result<bool, String> {
+    let all = native::layout()?;
+    let target = all
+        .iter()
+        .find(|d| d.name == p.monitor_device)
+        .ok_or("Profile display is missing")?;
+    if !p.monitor_instance.is_empty()
+        && !target.instance_id.eq_ignore_ascii_case(&p.monitor_instance)
+    {
+        return Err(
+            "The saved display port now belongs to a different monitor. Edit the profile target."
+                .into(),
+        );
+    }
+    Ok(target.active)
+}
+
 impl Operation {
     fn needs_pnp(&self) -> bool {
         matches!(self, Self::Devices(_))
             || matches!(self, Self::Profile(p) if p.actions().values().any(|a| *a != MonitorAction::None))
+    }
+    // Profiles that only set a mode on a connected screen can use direct Apply.
+    fn prepare(self) -> Result<Self, String> {
+        if let Self::Profile(p) = &self {
+            p.validate()?;
+            if !self.needs_pnp() && profile_target_active(p)? {
+                return Ok(Self::Mode(p.monitor_device.clone(), p.mode));
+            }
+        }
+        Ok(self)
     }
     fn apply(self, saved: &[Display]) -> Result<(), String> {
         match self {
@@ -38,7 +64,6 @@ impl Operation {
             Self::Projection(preset) => native::projection(&preset),
             Self::Devices(actions) => pnp::actions(&actions),
             Self::Profile(p) => {
-                p.validate()?;
                 // Enable first so the saved display can acquire an active path.
                 let actions = p.actions();
                 let enables = actions
@@ -49,17 +74,7 @@ impl Operation {
                 if !enables.is_empty() {
                     pnp::actions(&enables)?;
                 }
-                let all = native::displays()?;
-                let target = all
-                    .iter()
-                    .find(|d| d.name == p.monitor_device)
-                    .ok_or("Profile display is missing")?;
-                if !p.monitor_instance.is_empty()
-                    && !target.instance_id.eq_ignore_ascii_case(&p.monitor_instance)
-                {
-                    return Err("The saved display port now belongs to a different monitor. Edit the profile target.".into());
-                }
-                if !target.active {
+                if !profile_target_active(&p)? {
                     native::extend(std::slice::from_ref(&p.monitor_device), saved)?;
                 }
                 native::apply_mode(&p.monitor_device, p.mode)?;
@@ -78,185 +93,126 @@ impl Operation {
 enum Command {
     Refresh,
     Apply(Operation),
-    Keep,
-    Revert,
     Remove(String),
     Shutdown,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct State {
     displays: Vec<Display>,
     monitors: Vec<Monitor>,
     monitor_error: Option<String>,
     status: String,
-    pending: bool,
-    can_keep: bool,
-    deadline: Option<Instant>,
 }
-struct Recovery {
-    snapshot: native::Snapshot,
-    monitors: Option<Vec<Monitor>>,
-    deadline: Option<Instant>,
-}
-impl Recovery {
-    fn restore(&self) -> Result<(), String> {
-        if let Some(monitors) = &self.monitors {
-            pnp::restore_enabled(monitors)?;
-        }
-        native::restore(&self.snapshot)?;
-        if let Some(monitors) = &self.monitors {
-            pnp::restore(monitors)?;
-        }
-        Ok(())
-    }
-}
-fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<State>, ctx: egui::Context) {
-    let mut pending: Option<Recovery> = None;
-    let mut saved: BTreeMap<String, Display> = BTreeMap::new();
-    let mut status = "Ready. Select a monitor to begin.".to_owned();
-    let mut start_timer = false;
-    loop {
-        let mut state = State::default();
+
+impl State {
+    fn refresh(&mut self) {
         match native::displays() {
-            Ok(displays) => {
-                for d in displays.iter().filter(|d| d.active) {
-                    saved.insert(d.name.clone(), d.clone());
-                }
-                state.displays = displays;
+            Ok(displays) => self.displays = displays,
+            Err(e) => {
+                self.displays.clear();
+                self.status
+                    .push_str(&format!("\nDisplay discovery failed: {e}"));
             }
-            Err(e) => status = format!("Display discovery failed: {e}"),
         }
         match pnp::monitors() {
-            Ok(monitors) => state.monitors = monitors,
-            Err(e) => state.monitor_error = Some(e),
-        }
-        // Start the confirmation interval only after discovery has completed.
-        if start_timer {
-            if let Some(p) = pending.as_mut() {
-                p.deadline = Some(Instant::now() + Duration::from_secs(15));
+            Ok(monitors) => {
+                self.monitors = monitors;
+                self.monitor_error = None;
             }
-            start_timer = false;
-        }
-        state.pending = pending.is_some();
-        state.deadline = pending.as_ref().and_then(|p| p.deadline);
-        state.can_keep = state.deadline.is_some();
-        state.status = status.clone();
-        if tx.send(state).is_err() {
-            if let Some(p) = pending {
-                let _ = p.restore();
+            Err(e) => {
+                self.monitors.clear();
+                self.monitor_error = Some(e);
             }
+        }
+    }
+
+    fn apply_mode(&mut self, id: &str, mode: Mode) {
+        let result = native::apply_mode(id, mode);
+        let current = native::current_mode(id);
+        if let Some(d) = self.displays.iter_mut().find(|d| d.name == id) {
+            d.mode = current;
+        }
+        self.status = match result {
+            Ok(()) => format!("Applied {} to {id}", mode.label()),
+            Err(error) => format!("Could not apply mode: {error}"),
+        };
+    }
+}
+
+// Multi-step writes can fail partway through. Restore only on error.
+fn apply_group(operation: Operation, saved: &[Display]) -> Result<(), String> {
+    let snapshot = native::snapshot()?;
+    let monitors = if operation.needs_pnp() {
+        Some(pnp::monitors()?)
+    } else {
+        None
+    };
+    if let Err(error) = operation.apply(saved) {
+        let recover = || -> Result<(), String> {
+            if let Some(before) = &monitors {
+                pnp::restore_enabled(before)?;
+            }
+            native::restore(&snapshot)?;
+            if let Some(before) = &monitors {
+                pnp::restore(before)?;
+            }
+            Ok(())
+        };
+        return Err(match recover() {
+            Ok(()) => format!("{error}\nPrevious configuration restored."),
+            Err(e) => format!("{error}\nRestore failed: {e}"),
+        });
+    }
+    Ok(())
+}
+
+fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<State>, ctx: egui::Context) {
+    let mut state = State {
+        status: "Ready. Select a monitor to begin.".into(),
+        ..State::default()
+    };
+    let mut saved = BTreeMap::new();
+    state.refresh();
+    loop {
+        for d in state.displays.iter().filter(|d| d.active) {
+            saved.insert(d.name.clone(), d.clone());
+        }
+        if tx.send(state.clone()).is_err() {
             break;
         }
         ctx.request_repaint();
-        let command = if let Some(deadline) = pending.as_ref().and_then(|p| p.deadline) {
-            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(c) => c,
-                Err(mpsc::RecvTimeoutError::Timeout) => Command::Revert,
-                Err(_) => Command::Shutdown,
-            }
-        } else {
-            rx.recv().unwrap_or(Command::Shutdown)
+        let Ok(command) = rx.recv() else {
+            break;
         };
-        // An expired timeout wins over a queued late Keep or other UI command.
-        let command = if !matches!(command, Command::Shutdown)
-            && pending
-                .as_ref()
-                .and_then(|p| p.deadline)
-                .is_some_and(|t| Instant::now() >= t)
-        {
-            Command::Revert
-        } else {
-            command
-        };
+        let started = Instant::now();
         match command {
             Command::Refresh => {
-                status = "Display and monitor inventory refreshed".into();
+                state.status = "Display and monitor inventory refreshed".into();
+                state.refresh();
             }
-            Command::Apply(operation) => {
-                if pending.is_some() {
-                    status = "Keep or Revert the pending changes first".into();
-                    continue;
+            Command::Apply(operation) => match operation.prepare() {
+                Err(e) => state.status = e,
+                Ok(Operation::Mode(id, mode)) => state.apply_mode(&id, mode),
+                Ok(operation) => {
+                    let layout: Vec<_> = saved.values().cloned().collect();
+                    state.status = match apply_group(operation, &layout) {
+                        Ok(()) => "Changes applied".into(),
+                        Err(e) => format!("Operation failed: {e}"),
+                    };
+                    state.refresh();
                 }
-                let recovery = native::snapshot().and_then(|snapshot| {
-                    Ok(Recovery {
-                        snapshot,
-                        monitors: if operation.needs_pnp() {
-                            Some(pnp::monitors()?)
-                        } else {
-                            None
-                        },
-                        deadline: None,
-                    })
-                });
-                match recovery {
-                    Err(e) => {
-                        status = format!("Could not capture recovery state; no changes sent: {e}")
-                    }
-                    Ok(recovery) => {
-                        let layout: Vec<_> = saved.values().cloned().collect();
-                        match operation.apply(&layout) {
-                            Ok(()) => {
-                                start_timer = true;
-                                pending = Some(recovery);
-                                status = "Changes applied. Keep within 15 seconds or the previous configuration will be restored.".into();
-                            }
-                            Err(e) => match recovery.restore() {
-                                Ok(()) => {
-                                    status = format!(
-                                        "Operation failed: {e}\nPrevious configuration restored."
-                                    )
-                                }
-                                Err(restore) => {
-                                    status = format!(
-                                        "Operation failed: {e}\nRESTORE FAILED: {restore}. Reconnect the display, then retry Revert."
-                                    );
-                                    pending = Some(recovery);
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-            Command::Keep => {
-                if pending.as_ref().is_some_and(|p| p.deadline.is_some()) {
-                    pending = None;
-                    status = "Changes kept".into();
-                }
-            }
-            Command::Revert => {
-                if let Some(p) = &pending {
-                    match p.restore() {
-                        Ok(()) => {
-                            pending = None;
-                            status = "Previous configuration restored and verified".into();
-                        }
-                        Err(e) => {
-                            status = format!(
-                                "RESTORE FAILED: {e}. Reconnect the display and retry Revert."
-                            );
-                            if let Some(p) = &mut pending {
-                                p.deadline = None;
-                            }
-                        }
-                    }
-                }
-            }
+            },
             Command::Remove(id) => {
-                if pending.is_some() {
-                    status = "Keep or Revert the pending changes before uninstalling".into();
-                } else {
-                    status = pnp::remove(&id)
-                        .map(|_| "Ghost monitor uninstalled".into())
-                        .unwrap_or_else(|e| e);
-                }
+                state.status = pnp::remove(&id)
+                    .map(|_| "Ghost monitor uninstalled".into())
+                    .unwrap_or_else(|e| e);
+                state.refresh();
             }
-            Command::Shutdown => {
-                if let Some(p) = pending {
-                    let _ = p.restore();
-                }
-                break;
-            }
+            Command::Shutdown => break,
         }
+        state
+            .status
+            .push_str(&format!("  ({} ms)", started.elapsed().as_millis()));
     }
 }
 
@@ -370,7 +326,7 @@ impl App {
             });
             let query = self.search.to_lowercase().replace('×', "x");
             let mut apply = None;
-            ui.add_enabled_ui(!self.busy && !self.state.pending && d.active, |ui| {
+            ui.add_enabled_ui(!self.busy && d.active, |ui| {
                 if ui
                     .add_enabled(
                         self.selected_mode.is_some(),
@@ -465,10 +421,7 @@ impl App {
                         ui.label(format!("{} - {}", p.monitor_name, p.monitor_device));
                         ui.horizontal(|ui| {
                             if ui
-                                .add_enabled(
-                                    !self.busy && !self.state.pending,
-                                    egui::Button::new("Apply"),
-                                )
+                                .add_enabled(!self.busy, egui::Button::new("Apply"))
                                 .clicked()
                             {
                                 apply = Some(p.clone());
@@ -594,89 +547,85 @@ impl App {
             ui.colored_label(RED, e);
         }
         let mut operation = None;
-        ui.add_enabled_ui(
-            !self.busy && !self.state.pending && self.state.monitor_error.is_none(),
-            |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Enable all").clicked() {
-                        operation = Some(
-                            self.state
-                                .monitors
-                                .iter()
-                                .filter(|m| m.present && !m.enabled)
-                                .map(|m| (m.instance_id.clone(), MonitorAction::Enable))
-                                .collect(),
-                        );
-                    }
-                    if ui.button("Disable secondary monitors").clicked() {
-                        let primary = self
-                            .state
-                            .displays
+        ui.add_enabled_ui(!self.busy && self.state.monitor_error.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Enable all").clicked() {
+                    operation = Some(
+                        self.state
+                            .monitors
                             .iter()
-                            .find(|d| d.primary)
-                            .map(|d| d.instance_id.as_str());
-                        operation = Some(
-                            self.state
-                                .monitors
-                                .iter()
-                                .filter(|m| {
-                                    m.present
-                                        && m.enabled
-                                        && primary.is_some_and(|p| {
-                                            !p.eq_ignore_ascii_case(&m.instance_id)
-                                        })
-                                })
-                                .map(|m| (m.instance_id.clone(), MonitorAction::Disable))
-                                .collect(),
-                        );
+                            .filter(|m| m.present && !m.enabled)
+                            .map(|m| (m.instance_id.clone(), MonitorAction::Enable))
+                            .collect(),
+                    );
+                }
+                if ui.button("Disable secondary monitors").clicked() {
+                    let primary = self
+                        .state
+                        .displays
+                        .iter()
+                        .find(|d| d.primary)
+                        .map(|d| d.instance_id.as_str());
+                    operation = Some(
+                        self.state
+                            .monitors
+                            .iter()
+                            .filter(|m| {
+                                m.present
+                                    && m.enabled
+                                    && primary
+                                        .is_some_and(|p| !p.eq_ignore_ascii_case(&m.instance_id))
+                            })
+                            .map(|m| (m.instance_id.clone(), MonitorAction::Disable))
+                            .collect(),
+                    );
+                }
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("monitors")
+                .show(ui, |ui| {
+                    for m in &self.state.monitors {
+                        ui.group(|ui| {
+                            ui.strong(&m.name);
+                            ui.small(&m.instance_id);
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    if m.enabled && m.present { GREEN } else { RED },
+                                    format!(
+                                        "{} | {} | problem {}",
+                                        if !m.present {
+                                            "Ghost / absent"
+                                        } else if m.enabled {
+                                            "Enabled"
+                                        } else {
+                                            "Disabled"
+                                        },
+                                        m.status,
+                                        m.problem
+                                    ),
+                                );
+                                if m.present
+                                    && ui
+                                        .button(if m.enabled { "Disable" } else { "Enable" })
+                                        .clicked()
+                                {
+                                    operation = Some(BTreeMap::from([(
+                                        m.instance_id.clone(),
+                                        if m.enabled {
+                                            MonitorAction::Disable
+                                        } else {
+                                            MonitorAction::Enable
+                                        },
+                                    )]));
+                                }
+                                if !m.present && ui.button("Uninstall ghost").clicked() {
+                                    self.confirm_remove = Some(m.instance_id.clone());
+                                }
+                            });
+                        });
                     }
                 });
-                egui::ScrollArea::vertical()
-                    .id_salt("monitors")
-                    .show(ui, |ui| {
-                        for m in &self.state.monitors {
-                            ui.group(|ui| {
-                                ui.strong(&m.name);
-                                ui.small(&m.instance_id);
-                                ui.horizontal(|ui| {
-                                    ui.colored_label(
-                                        if m.enabled && m.present { GREEN } else { RED },
-                                        format!(
-                                            "{} | {} | problem {}",
-                                            if !m.present {
-                                                "Ghost / absent"
-                                            } else if m.enabled {
-                                                "Enabled"
-                                            } else {
-                                                "Disabled"
-                                            },
-                                            m.status,
-                                            m.problem
-                                        ),
-                                    );
-                                    if m.present
-                                        && ui
-                                            .button(if m.enabled { "Disable" } else { "Enable" })
-                                            .clicked()
-                                    {
-                                        operation = Some(BTreeMap::from([(
-                                            m.instance_id.clone(),
-                                            if m.enabled {
-                                                MonitorAction::Disable
-                                            } else {
-                                                MonitorAction::Enable
-                                            },
-                                        )]));
-                                    }
-                                    if !m.present && ui.button("Uninstall ghost").clicked() {
-                                        self.confirm_remove = Some(m.instance_id.clone());
-                                    }
-                                });
-                            });
-                        }
-                    });
-            },
-        );
+        });
         if let Some(actions) = operation {
             self.apply(Operation::Devices(actions));
         }
@@ -684,7 +633,7 @@ impl App {
     fn topology(&mut self, ui: &mut egui::Ui) {
         ui.heading("Topology & displays");
         let mut operation = None;
-        ui.add_enabled_ui(!self.busy && !self.state.pending, |ui| {
+        ui.add_enabled_ui(!self.busy, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (title, preset) in [
                     ("PC screen only", "internal"),
@@ -793,50 +742,19 @@ impl eframe::App for App {
             self.selection
                 .retain(|name| self.state.displays.iter().any(|d| d.name == *name));
         }
-        if ctx.input(|i| i.viewport().close_requested()) && (self.busy || self.state.pending) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.busy {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.state.status =
-                "Wait for the operation, then Keep or Revert before closing.".into();
+            self.state.status = "Wait for the current operation to finish before closing.".into();
         }
         egui::TopBottomPanel::bottom("status")
             .resizable(true)
-            .default_height(110.)
+            .default_height(54.)
             .show(ctx, |ui| {
                 if self.busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label("Working...");
                     });
-                }
-                if self.state.pending {
-                    ui.horizontal(|ui| {
-                        let remaining = self
-                            .state
-                            .deadline
-                            .map(|t| t.saturating_duration_since(Instant::now()).as_secs());
-                        ui.colored_label(
-                            CYAN,
-                            remaining
-                                .map(|n| format!("Reverting in {n}s"))
-                                .unwrap_or_else(|| "Recovery required".into()),
-                        );
-                        if ui
-                            .add_enabled(
-                                !self.busy && self.state.can_keep,
-                                egui::Button::new("Keep changes"),
-                            )
-                            .clicked()
-                        {
-                            self.send(Command::Keep);
-                        }
-                        if ui
-                            .add_enabled(!self.busy, egui::Button::new("Revert"))
-                            .clicked()
-                        {
-                            self.send(Command::Revert);
-                        }
-                    });
-                    ctx.request_repaint_after(Duration::from_millis(100));
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.label(&self.state.status);
@@ -847,7 +765,7 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 ui.add_space(20.);
                 ui.heading(RichText::new("DISPLAY\nMASTER").color(CYAN));
-                ui.small("v2.0 - Rust");
+                ui.small(concat!("v", env!("CARGO_PKG_VERSION"), " - Rust"));
                 ui.add_space(25.);
                 for (i, title) in ["Resolution", "Profiles", "Monitors", "Topology"]
                     .iter()
@@ -857,10 +775,7 @@ impl eframe::App for App {
                 }
                 ui.add_space(24.);
                 if ui
-                    .add_enabled(
-                        !self.busy && !self.state.pending,
-                        egui::Button::new("Refresh"),
-                    )
+                    .add_enabled(!self.busy, egui::Button::new("Refresh"))
                     .clicked()
                 {
                     self.send(Command::Refresh);
@@ -880,10 +795,7 @@ impl eframe::App for App {
                 );
                 if !native::admin()
                     && ui
-                        .add_enabled(
-                            !self.state.pending && !self.busy,
-                            egui::Button::new("Run as Admin"),
-                        )
+                        .add_enabled(!self.busy, egui::Button::new("Run as Admin"))
                         .clicked()
                 {
                     match native::elevate(&self.profiles_path) {
@@ -939,9 +851,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let path = value("--profiles").unwrap_or_else(profiles::default_path);
     if let Some(report) = value("--discovery-smoke") {
+        let start = Instant::now();
         let displays = native::displays()?;
+        let displays_ms = start.elapsed().as_secs_f64() * 1000.;
+        let start = Instant::now();
         let monitors = pnp::monitors();
-        let report_data = serde_json::json!({"displays":displays,"monitors":monitors.as_ref().ok(),"monitor_error":monitors.as_ref().err(),"mutations_dispatched":0});
+        let pnp_ms = start.elapsed().as_secs_f64() * 1000.;
+        let mut driver_check_ms = None;
+        if args.iter().any(|arg| arg == "--check-current-mode") {
+            let primary = displays
+                .iter()
+                .find(|d| d.primary && d.active)
+                .ok_or("No active primary display")?;
+            let start = Instant::now();
+            native::check_mode(&primary.name, primary.mode.ok_or("No current mode")?)?;
+            driver_check_ms = Some(start.elapsed().as_secs_f64() * 1000.);
+        }
+        let report_data = serde_json::json!({"displays":displays,"monitors":monitors.as_ref().ok(),"monitor_error":monitors.as_ref().err(),"mutations_dispatched":0, "displays_ms": displays_ms, "pnp_ms": pnp_ms, "driver_check_ms": driver_check_ms});
         std::fs::write(report, serde_json::to_vec_pretty(&report_data)?)?;
         return Ok(());
     }

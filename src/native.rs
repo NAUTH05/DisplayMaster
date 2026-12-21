@@ -36,6 +36,15 @@ fn mode(dm: &DEVMODEW) -> Mode {
     }
 }
 pub fn displays() -> Result<Vec<Display>, String> {
+    inventory(true)
+}
+
+/// Only the resolution picker needs the full list of driver modes.
+pub fn layout() -> Result<Vec<Display>, String> {
+    inventory(false)
+}
+
+fn inventory(include_modes: bool) -> Result<Vec<Display>, String> {
     let mut result = vec![];
     for i in 0..256 {
         let mut dd = DISPLAY_DEVICEW {
@@ -79,12 +88,14 @@ pub fn displays() -> Result<Vec<Display>, String> {
             .map(|m| unsafe { m.Anonymous1.Anonymous2.dmPosition })
             .unwrap_or_default();
         let mut modes = BTreeSet::new();
-        for index in 0..16384 {
-            let Some(dm) = settings(&name, index) else {
-                break;
-            };
-            if dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0 {
-                modes.insert(mode(&dm));
+        if include_modes && dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0 {
+            for index in 0..16384 {
+                let Some(dm) = settings(&name, index) else {
+                    break;
+                };
+                if dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0 {
+                    modes.insert(mode(&dm));
+                }
             }
         }
         result.push(Display {
@@ -119,37 +130,55 @@ fn change(name: Option<&str>, dm: Option<&DEVMODEW>, flags: u32) -> Result<(), S
     };
     match code {
         DISP_CHANGE_SUCCESSFUL => Ok(()),
-        DISP_CHANGE_RESTART => Err("Windows requires a restart; change was not confirmed".into()),
+        DISP_CHANGE_RESTART => Err("Windows requires a restart for this mode".into()),
         _ => Err(format!("ChangeDisplaySettingsExW failed ({code})")),
     }
 }
 fn exact(name: &str) -> Result<Display, String> {
-    displays()?
+    layout()?
         .into_iter()
         .find(|d| d.name == name)
         .ok_or_else(|| format!("Display disappeared: {name}"))
 }
-pub fn apply_mode(name: &str, requested: Mode) -> Result<(), String> {
+/// Use only the four fields selected by the user, like the Python DEVMODE.
+fn mode_request(requested: Mode) -> Result<DEVMODEW, String> {
     requested.validate()?;
-    let d = exact(name)?;
-    if !d.active {
+    Ok(DEVMODEW {
+        dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL,
+        dmPelsWidth: requested.width,
+        dmPelsHeight: requested.height,
+        dmDisplayFrequency: requested.frequency,
+        dmBitsPerPel: requested.bpp,
+        ..devmode()
+    })
+}
+
+pub fn current_mode(name: &str) -> Option<Mode> {
+    settings(name, ENUM_CURRENT_SETTINGS).as_ref().map(mode)
+}
+
+fn submit_mode(
+    requested: Mode,
+    mut submit: impl FnMut(&DEVMODEW, u32) -> Result<(), String>,
+) -> Result<(), String> {
+    let dm = mode_request(requested)?;
+    submit(&dm, CDS_TEST)?;
+    submit(&dm, CDS_UPDATEREGISTRY)
+}
+
+pub fn apply_mode(name: &str, requested: Mode) -> Result<(), String> {
+    if current_mode(name).is_none() {
         return Err("Target display is inactive".into());
     }
-    // Resolve the complete driver mode, retaining its orientation/interlace fields.
-    let mut dm = (0..16384)
-        .map_while(|i| settings(name, i))
-        .find(|dm| mode(dm) == requested)
-        .ok_or("Mode is not supported. Add custom modes using your GPU control panel first.")?;
-    dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
-    change(Some(name), Some(&dm), CDS_TEST)?;
-    change(Some(name), Some(&dm), CDS_UPDATEREGISTRY)?;
-    if exact(name)?.mode != Some(requested) {
-        return Err("Windows did not retain the requested mode".into());
-    }
-    Ok(())
+    submit_mode(requested, |dm, flags| change(Some(name), Some(dm), flags))
+}
+
+/// Exercise the same driver check as Apply without submitting a change.
+pub fn check_mode(name: &str, requested: Mode) -> Result<(), String> {
+    change(Some(name), Some(&mode_request(requested)?), CDS_TEST)
 }
 pub fn primary(name: &str) -> Result<(), String> {
-    let all = displays()?;
+    let all = layout()?;
     let target = all
         .iter()
         .find(|d| d.name == name && d.active)
@@ -176,7 +205,7 @@ pub fn primary(name: &str) -> Result<(), String> {
     Ok(())
 }
 pub fn disconnect(names: &[String]) -> Result<(), String> {
-    let all = displays()?;
+    let all = layout()?;
     if !all.iter().any(|d| d.active && !names.contains(&d.name)) {
         return Err("At least one active display must remain".into());
     }
@@ -198,7 +227,7 @@ pub fn disconnect(names: &[String]) -> Result<(), String> {
         change(Some(name), Some(&dm), CDS_UPDATEREGISTRY | CDS_NORESET)?;
     }
     change(None, None, 0)?;
-    if displays()?
+    if layout()?
         .iter()
         .any(|d| names.contains(&d.name) && d.active)
     {
@@ -215,7 +244,7 @@ pub fn extend(names: &[String], saved: &[Display]) -> Result<(), String> {
         let previous = saved
             .iter()
             .find(|d| d.name == *name && d.active && d.mode.is_some());
-        let right = displays()?
+        let right = layout()?
             .iter()
             .filter(|d| d.active)
             .map(|d| d.x + d.mode.map_or(0, |m| m.width as i32))
@@ -313,7 +342,7 @@ pub fn snapshot() -> Result<Snapshot, String> {
     Ok(Snapshot {
         active: config(QDC_ONLY_ACTIVE_PATHS)?,
         database: config(QDC_DATABASE_CURRENT)?,
-        before: displays()?,
+        before: layout()?,
     })
 }
 pub fn restore(s: &Snapshot) -> Result<(), String> {
@@ -321,7 +350,7 @@ pub fn restore(s: &Snapshot) -> Result<(), String> {
     set(&s.database, SDC_APPLY | SDC_SAVE_TO_DATABASE)?;
     set(&s.active, SDC_VALIDATE)?;
     set(&s.active, SDC_APPLY)?;
-    let after = displays()?;
+    let after = layout()?;
     for before in s.before.iter().filter(|d| d.active) {
         if !after.iter().any(|d| {
             d.name == before.name
@@ -353,7 +382,7 @@ pub fn projection(preset: &str) -> Result<(), String> {
             return Err(format!("Projection {preset}: Windows error {code}"));
         }
     }
-    displays()?;
+    layout()?;
     Ok(())
 }
 fn source_name(p: &DISPLAYCONFIG_PATH_INFO) -> Result<String, String> {
@@ -375,7 +404,7 @@ fn source_name(p: &DISPLAYCONFIG_PATH_INFO) -> Result<String, String> {
 }
 pub fn duplicate(name: &str) -> Result<(), String> {
     let target = exact(name)?;
-    let main = displays()?
+    let main = layout()?
         .into_iter()
         .find(|d| d.primary)
         .ok_or("No primary display")?;
@@ -440,5 +469,37 @@ pub fn elevate(profiles: &std::path::Path) -> Result<(), String> {
         Ok(())
     } else {
         Err("Elevation cancelled or could not be started".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mode_apply_persists_once_after_driver_test() {
+        let mut calls = Vec::new();
+        let requested = Mode {
+            frequency: 180,
+            ..Mode::default()
+        };
+        submit_mode(requested, |dm, flags| {
+            assert_eq!(mode(dm), requested);
+            assert_eq!(dm.dmFields & DM_POSITION, 0);
+            calls.push(flags);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, [CDS_TEST, CDS_UPDATEREGISTRY]);
+    }
+
+    #[test]
+    fn driver_rejection_stops_before_registry_write() {
+        let mut calls = Vec::new();
+        let result = submit_mode(Mode::default(), |_, flags| {
+            calls.push(flags);
+            Err("unsupported".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, [CDS_TEST]);
     }
 }
