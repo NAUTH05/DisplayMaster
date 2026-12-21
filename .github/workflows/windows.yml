@@ -1,0 +1,92 @@
+name: Windows Rust build and release
+
+on:
+  push:
+    branches: ["rust/rewrite-release"]
+    tags: ["rust-v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Regression tests (no hardware changes)
+        run: cargo test --locked --all-targets
+      - name: Build standalone Windows executable
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Package and inspect executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/displaymaster.exe dist/DisplayMaster.exe
+          $pe = [IO.File]::ReadAllBytes((Resolve-Path dist/DisplayMaster.exe))
+          $offset = [BitConverter]::ToInt32($pe, 0x3c)
+          if ([BitConverter]::ToUInt16($pe, $offset + 4) -ne 0x8664) { throw 'Expected AMD64 executable' }
+          if ([BitConverter]::ToUInt16($pe, $offset + 24 + 68) -ne 2) { throw 'Expected Windows GUI subsystem' }
+          $hash = (Get-FileHash dist/DisplayMaster.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  DisplayMaster.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Copy-Item README.md dist/README.md
+          Compress-Archive -Path dist/DisplayMaster.exe,dist/SHA256SUMS.txt,dist/README.md -DestinationPath dist/DisplayMaster-windows-x64.zip
+          "Executable SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DisplayMaster-windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/rust-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DisplayMaster-windows-x64
+          path: dist
+      - name: Publish executable to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          cat > notes.md <<EOF
+          DisplayMaster rewritten from scratch in Rust from Python commit cd9e2f932d84521acf6a499084d9f6115cdb1c1e.
+
+          Download **DisplayMaster.exe** for Windows 10/11 x64, or the ZIP with README and SHA256SUMS.txt. Python and a separate Rust runtime are not required. Monitor device actions use Windows PowerShell and may require Run as Admin.
+
+          Includes Resolution, Profiles, Monitors, Topology, Win+P presets, legacy profile import and a 15-second Keep/Revert confirmation. The previous Rust implementation is not part of this branch.
+
+          Build validation includes formatting, Clippy, regression tests and PE architecture/subsystem inspection. Real display/PnP mutations still require hardware testing. Per-monitor cloning requires the same GPU; the global Duplicate preset delegates to Windows.
+
+          Source commit: $COMMIT_SHA
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/DisplayMaster.exe dist/DisplayMaster-windows-x64.zip dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/DisplayMaster.exe dist/DisplayMaster-windows-x64.zip dist/SHA256SUMS.txt --verify-tag --title "DisplayMaster $RELEASE_TAG - Rust rewrite" --notes-file notes.md --latest=false
+          fi
