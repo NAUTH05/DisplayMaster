@@ -192,7 +192,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<State>, ctx: egui::Conte
                     Err(e) => {
                         status = format!("Could not capture recovery state; no changes sent: {e}")
                     }
-                    Ok(mut recovery) => {
+                    Ok(recovery) => {
                         let layout: Vec<_> = saved.values().cloned().collect();
                         match operation.apply(&layout) {
                             Ok(()) => {
@@ -883,7 +883,7 @@ impl eframe::App for App {
                         )
                         .clicked()
                 {
-                    match native::elevate() {
+                    match native::elevate(&self.profiles_path) {
                         Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                         Err(e) => self.state.status = e,
                     }

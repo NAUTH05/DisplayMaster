@@ -422,14 +422,16 @@ pub fn duplicate(name: &str) -> Result<(), String> {
 pub fn admin() -> bool {
     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
-pub fn elevate() -> Result<(), String> {
+pub fn elevate(profiles: &std::path::Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let profiles = std::path::absolute(profiles).map_err(|e| e.to_string())?;
+    let parameters = wide(&format!("--profiles \"{}\"", profiles.display()));
     let result = unsafe {
         windows_sys::Win32::UI::Shell::ShellExecuteW(
             null_mut(),
             wide("runas").as_ptr(),
             wide(&exe.to_string_lossy()).as_ptr(),
-            null(),
+            parameters.as_ptr(),
             null(),
             1,
         )

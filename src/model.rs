@@ -172,7 +172,11 @@ pub fn validate_monitor_actions(
     if actions.values().any(|a| *a == MonitorAction::Disable) {
         let survives = displays
             .iter()
-            .filter(|d| d.active && d.mode.is_some() && !d.instance_id.is_empty())
+            .filter(|d| {
+                d.active
+                    && d.mode.is_some_and(|m| m.width > 0 && m.height > 0)
+                    && !d.instance_id.is_empty()
+            })
             .any(|d| {
                 monitors.iter().any(|m| {
                     m.present && m.enabled && m.instance_id.eq_ignore_ascii_case(&d.instance_id)
@@ -190,6 +194,97 @@ pub fn validate_monitor_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn monitor(id: &str) -> Monitor {
+        Monitor {
+            instance_id: id.into(),
+            name: "Identical model".into(),
+            status: "OK".into(),
+            enabled: true,
+            present: true,
+            problem: 0,
+        }
+    }
+    fn display(id: &str, active: bool) -> Display {
+        Display {
+            name: id.into(),
+            adapter: "GPU".into(),
+            monitor_name: "Identical model".into(),
+            instance_id: id.into(),
+            active,
+            primary: id == "A",
+            mode: active.then(Mode::default),
+            x: 0,
+            y: 0,
+            modes: vec![Mode::default()],
+        }
+    }
+    #[test]
+    fn enabled_replacement_without_active_path_does_not_allow_disabling_only_screen() {
+        let actions = BTreeMap::from([
+            ("A".into(), MonitorAction::Disable),
+            ("B".into(), MonitorAction::Enable),
+        ]);
+        let monitors = [monitor("A"), monitor("B")];
+        assert!(
+            validate_monitor_actions(
+                &actions,
+                &monitors,
+                &[display("A", true), display("B", false)]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_monitor_actions(
+                &actions,
+                &monitors,
+                &[display("A", true), display("B", true)]
+            )
+            .is_ok()
+        );
+    }
+    #[test]
+    fn identical_names_preserve_independent_instance_actions() {
+        let monitors = [monitor("A"), monitor("B")];
+        let actions = BTreeMap::from([("b".into(), MonitorAction::Disable)]);
+        assert!(
+            validate_monitor_actions(
+                &actions,
+                &monitors,
+                &[display("A", true), display("B", true)]
+            )
+            .is_ok()
+        );
+        let both = BTreeMap::from([
+            ("A".into(), MonitorAction::Disable),
+            ("B".into(), MonitorAction::Disable),
+        ]);
+        assert!(
+            validate_monitor_actions(&both, &monitors, &[display("A", true), display("B", true)])
+                .is_err()
+        );
+    }
+    #[test]
+    fn missing_ghost_and_ambiguous_device_actions_are_rejected() {
+        let actions = BTreeMap::from([("A".into(), MonitorAction::Enable)]);
+        let mut ghost = monitor("A");
+        ghost.present = false;
+        assert!(validate_monitor_actions(&actions, &[ghost], &[display("A", true)]).is_err());
+        assert!(
+            validate_monitor_actions(
+                &actions,
+                &[monitor("A"), monitor("a")],
+                &[display("A", true)]
+            )
+            .is_err()
+        );
+        let duplicate = BTreeMap::from([
+            ("A".into(), MonitorAction::Enable),
+            ("a".into(), MonitorAction::Enable),
+        ]);
+        assert!(
+            validate_monitor_actions(&duplicate, &[monitor("A")], &[display("A", true)]).is_err()
+        );
+    }
     #[test]
     fn legacy_profile_keeps_fields_and_explicit_no_change() {
         let p: Profile = serde_json::from_str(r#"{"id":"p","name":"Old","monitor_device":"DISPLAY1","width":1920,"height":1080,"frequency":60,"disable_monitors":["MON"],"monitor_actions":{"mon":"none"},"created":"2020"}"#).unwrap();
