@@ -14,3 +14,5 @@ venv/
 # Local monitor settings and session logs
 /display_profiles.json
 *.jsonl
+# Rust compiler output
+/target/

@@ -857,7 +857,10 @@ impl eframe::App for App {
                 }
                 ui.add_space(24.);
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Refresh"))
+                    .add_enabled(
+                        !self.busy && !self.state.pending,
+                        egui::Button::new("Refresh"),
+                    )
                     .clicked()
                 {
                     self.send(Command::Refresh);
@@ -891,7 +894,11 @@ impl eframe::App for App {
             });
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             0 => self.resolution(ui),
-            1 => self.profiles(ui),
+            1 => {
+                egui::ScrollArea::vertical()
+                    .id_salt("profile_page")
+                    .show(ui, |ui| self.profiles(ui));
+            }
             2 => self.monitors(ui),
             _ => self.topology(ui),
         });
